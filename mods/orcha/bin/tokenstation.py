@@ -25,6 +25,12 @@ On a Mac with no Orcherd, only a terminal (installed by the hub's
   tokenstation.py service install|remove the agent that runs `sync` every minute
   tokenstation.py update                 fetch this client again from the paired hub (pinned)
   tokenstation.py uninstall              restore, unpair, remove the agent and the client
+  tokenstation.py version                this file's VERSION
+
+Orcherd's copy updates itself from the hub: when the hub's client has a
+higher VERSION, `sync` fetches it (pinned, only if it compiles) into
+~/.local/share/orcherd/tokenstation.py and Orcherd's copy runs that one
+until a newer Orcherd brings one at least as new.
 
 Files: ~/.config/orcherd/station.json (the hub's address, its cert pin, this
 Mac's id, the hub's name), the machine key in the Keychain item
@@ -71,6 +77,10 @@ import unicodedata
 from datetime import datetime
 from urllib.parse import urlsplit
 
+# Raise by one on every change to this file. The hub tells clients its copy's
+# VERSION; Orcherd's copy runs the hub's when that one is higher (hand_over).
+VERSION = 1
+
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(HOME, ".config", "orcherd")
 LINK_FILE = os.path.join(CONFIG_DIR, "station.json")
@@ -91,6 +101,8 @@ BORROW_LAST = os.path.join(CACHE, "station-borrow-last.json")  # a borrow was re
 LOCK_FILE = os.path.join(CACHE, "station.lock")
 CERT_FILE = os.path.join(CONFIG_DIR, "station-cert.pem")
 CLIENT_DIR = os.path.join(HOME, ".local", "share", "token-station-client")
+# The hub's client, newer than the copy Orcherd brings: fetched by sync, run by hand_over.
+HUB_COPY = os.path.join(HOME, ".local", "share", "orcherd", "tokenstation.py")
 WRAPPER = os.path.join(HOME, ".local", "bin", "tokenstation")
 OLD_WRAPPER = os.path.join(HOME, ".local", "bin", "hubclaude")  # its name before 2026-11-08
 AGENT_LABEL = "com.token-station.client"
@@ -358,8 +370,10 @@ def pair_with(url, pin, code, name=None):
 
 
 def cmd_forget():
-    """Unpairs this Mac. The hub accounts' folders stay: their chats are yours."""
+    """Unpairs this Mac. The hub accounts' folders stay: their chats are yours.
+    The hub's client goes: Orcherd's own copy runs from the next call on."""
     with_suppressed(share_back)
+    with_suppressed(os.remove, HUB_COPY)
     link, key = read_json(LINK_FILE), kc_read()
     with locked():
         restore(link, key) if link and key else restore()
@@ -848,6 +862,7 @@ def sync(link):
     accounts = out.get("accounts", [])
     write_json(CACHE_FILE, {"at": time.time(), "error": None, "hub_name": out.get("hub_name"),
                             "grant": out.get("grant"), "accounts": accounts})
+    update_orcherd_copy(link, out.get("client_version"))
 
     gone, live = [], []
     for l in leases:
@@ -1342,17 +1357,48 @@ def cmd_menu():
                 view = "settings"
 
 
-def cmd_update():
-    """Fetch this client again from the hub it is paired with, pinned like the
-    install, and swap it in only if it compiles. The agent's next sync and the
-    next `tokenstation` run the new one. Orcherd's copy comes with Orcherd."""
+def is_orcherd_copy():
+    """Orcherd's copy (in its mods/orcha/bin, or the hub's newer one it hands
+    over to) rather than a terminal install, which lives in CLIENT_DIR."""
+    return os.path.dirname(os.path.abspath(__file__)) != CLIENT_DIR
+
+
+def version_of(path):
+    """The VERSION a client file says, without running it; None: no such
+    file, or none in it."""
+    try:
+        with open(path, "rb") as fh:
+            m = re.search(rb"^VERSION = (\d+)$", fh.read(), re.M)
+    except OSError:
+        return None
+    return int(m.group(1)) if m else None
+
+
+def hand_over(argv):
+    """Orcherd's own copy runs HUB_COPY instead when that one is newer: the
+    hub's client, fetched by `sync`. A newer Orcherd brings a copy at least
+    as new, and then the hub's is left alone (and removed). The file must be
+    this user's and writable by no one else, like the copy it replaces."""
     here = os.path.abspath(__file__)
-    if os.path.dirname(here) != CLIENT_DIR:
-        raise Fail("This copy of tokenstation.py comes with Orcherd: update Orcherd instead.")
-    link = read_json(LINK_FILE)
-    if not link:
-        raise Fail("This Mac isn't paired with a hub: run the command from the hub's Machines › Add machine page.")
-    tmp = here + ".part"
+    if not is_orcherd_copy() or here == HUB_COPY:
+        return
+    v = version_of(HUB_COPY)
+    if v is None:
+        return
+    if v <= VERSION:
+        with_suppressed(os.remove, HUB_COPY)
+        return
+    st = os.stat(HUB_COPY)
+    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+        return
+    os.execv(sys.executable, [sys.executable] + (["-I"] if sys.flags.isolated else []) + [HUB_COPY] + argv[1:])
+
+
+def fetch_client(link, dest):
+    """The hub's tokenstation.py into `dest`, pinned like the install, swapped
+    in only if it compiles. True when it changed."""
+    make_dir(os.path.dirname(dest))
+    tmp = dest + ".part"
     try:
         r = subprocess.run(["curl", "-fsS", "-m", "30", "-k", "--pinnedpubkey", link["pin"], "-o", tmp,
                             link["url"] + "/client/tokenstation.py"], capture_output=True, text=True, timeout=40)
@@ -1363,16 +1409,50 @@ def cmd_update():
         with open(tmp, "rb") as fh:
             new = fh.read()
         try:
-            compile(new, here, "exec")
+            compile(new, dest, "exec")
         except (SyntaxError, ValueError):
             raise Fail("The hub sent a client that doesn't compile: this one is kept.")
-        with open(here, "rb") as fh:
-            same = fh.read() == new
-        os.replace(tmp, here)
+        try:
+            with open(dest, "rb") as fh:
+                same = fh.read() == new
+        except OSError:
+            same = False
+        os.chmod(tmp, 0o700)
+        os.replace(tmp, dest)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-    return "Already the hub's version." if same else "Updated from the hub: the next tokenstation runs it."
+    return not same
+
+
+def update_orcherd_copy(link, hub_version):
+    """Each sync: when the hub serves a newer client than the one running,
+    Orcherd's copy fetches it into HUB_COPY and hands over to it from the
+    next run on. A terminal install updates only when asked (`update`)."""
+    if not is_orcherd_copy() or not isinstance(hub_version, int) or hub_version <= VERSION:
+        return
+    try:
+        fetch_client(link, HUB_COPY)
+    except (Fail, OSError, subprocess.SubprocessError) as e:
+        log_error("station update", e)
+
+
+def cmd_update():
+    """Fetch this client again from the hub it is paired with. A terminal
+    install swaps itself; Orcherd's copy fetches it into HUB_COPY and runs it
+    while it is newer than the copy Orcherd brings."""
+    link = read_json(LINK_FILE)
+    if not link:
+        raise Fail("This Mac isn't paired with a hub: run the command from the hub's Machines › Add machine page.")
+    if is_orcherd_copy():
+        # A copy no newer than Orcherd's own is removed by hand_over on the next run.
+        fetch_client(link, HUB_COPY)
+        v = version_of(HUB_COPY)
+        if v is None or v <= VERSION:
+            return f"Already as new as the hub's (version {VERSION})."
+        return f"Updated from the hub: version {v} runs from the next call on."
+    changed = fetch_client(link, os.path.abspath(__file__))
+    return "Updated from the hub: the next tokenstation runs it." if changed else "Already the hub's version."
 
 
 def cmd_use(aid):
@@ -1511,6 +1591,8 @@ def main(argv):
             cmd_service(*rest)
         elif cmd == "update" and not rest:
             print(cmd_update())
+        elif cmd == "version" and not rest:
+            print(VERSION)
         elif cmd == "uninstall" and not rest:
             cmd_uninstall()
         else:
@@ -1534,4 +1616,5 @@ def log_error(where, message):
 
 
 if __name__ == "__main__":
+    hand_over(sys.argv)
     main(sys.argv)
