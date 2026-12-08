@@ -1,6 +1,27 @@
 {
   "id": "root",
   "type": "column",
+  "options": {
+    "process": {
+      "kind": "switch",
+      "label": "PROCESS",
+      "description": "Running agents as trains at the foot of the sidebar.",
+      "default": true
+    },
+    "status_bar": {
+      "kind": "switch",
+      "label": "Status bar",
+      "description": "The focused agent, its branch and changes, and the clock, along the bottom.",
+      "default": true,
+      "set": {
+        "off": {
+          "status": {
+            "hidden": true
+          }
+        }
+      }
+    }
+  },
   "preview": "layouts/orcha.svg",
   "titlebar": "none",
   "traffic_lights": [

@@ -9,14 +9,16 @@
 // ⌘F (or the search button) opens a find bar: the file then shows as plain
 // lines (a list orcha can scroll), every match in yellow, and ↵ / ⇧↵ go to
 // the next and previous one.
+// WRAP folds long lines. The mouse's back and forward buttons, or ‹ in the
+// header, step through the files this viewer showed.
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, InputState, Input, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
 import { readTextFile, shared, setShared, settings, panes, focused, exec } from "herdr";
 
-import { tokens, icon, closePane } from "./ui.js";
+import { tokens, icon, closePane, herdr020 } from "./ui.js";
 
-const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
+const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html", mdx: "md" };
 const MAX = 400000;
 const MARKDOWN = /\.(md|markdown|mdx)$/i;
 const ROW = 19;
@@ -32,6 +34,21 @@ const bindFind = (cx) => {
   bound = true;
   cx.bind_keys([{ keystroke: "cmd-f", action: FIND, context: "Input" }]);
 };
+
+// The file's own indent, for the editor's guides: tabs, else the smallest
+// step of leading spaces (two or more, so a doc comment's " *" doesn't count).
+function indent(lines) {
+  let tabs = 0;
+  let spaced = 0;
+  let step = 0;
+  for (const line of lines.slice(0, 500)) {
+    if (line.startsWith("\t")) tabs += 1;
+    const n = /^ +(?=\S)/.exec(line)?.[0].length ?? 0;
+    if (n) spaced += 1;
+    if (n >= 2 && (!step || n < step)) step = n;
+  }
+  return tabs > spaced ? { tab_size: 4, hard_tabs: true } : { tab_size: step && step <= 8 ? step : 2 };
+}
 
 const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -54,6 +71,10 @@ export default class Viewer {
     this.cur = 0; // the match shown
     this.lower = []; // the lines in lower case, for searching
     this.scroll = VirtualListScrollHandle.new();
+    this.wrap = false; // WRAP: long lines folded, kept from file to file
+    this.back = []; // the views shown before this one, newest last
+    this.ahead = []; // ...and after it, once you go back
+    this.moving = false; // the next view comes from back or forward
     bindFind(cx);
     this.findSeq = shared("orcha.viewerFind")?.seq ?? null;
     this.find = InputState.new({ placeholder: "Find in this file" });
@@ -119,6 +140,11 @@ export default class Viewer {
     const view = shared("orcha.view");
     if (!view || view.seq === this.seq) return;
     this.seq = view.seq;
+    if (this.view && !this.moving) {
+      this.back = [...this.back.slice(-49), this.view];
+      this.ahead = [];
+    }
+    this.moving = false;
     this.view = view;
     this.code?.release();
     this.code = null;
@@ -138,7 +164,10 @@ export default class Viewer {
           const k = tokens();
           if (MARKDOWN.test(view.path)) this.markdown = text.length > MAX ? text.slice(0, MAX) : text;
           const ext = view.path.includes(".") ? view.path.split(".").pop() : "txt";
+          const lines = text.split("\n");
           this.code = EditorState.new({
+            ...indent(lines),
+            soft_wrap: this.wrap,
             language: LANG[ext] ?? ext,
             readonly: true,
             value: text.length > MAX ? `${text.slice(0, MAX)}\n… (the rest is cut off)` : text,
@@ -146,7 +175,6 @@ export default class Viewer {
             font_size: 12.5,
             syntax: { keyword: k.ansi5, string: k.ansi2, comment: k.dim, function: k.ansi4, type: k.ansi3, number: k.ansi1, constant: k.ansi6 },
           });
-          const lines = text.split("\n");
           this.lines = lines;
           this.lower = lines.map((l) => l.toLowerCase());
           if (view.query) this.openFind(view.query);
@@ -181,6 +209,42 @@ export default class Viewer {
     }
     const root = target.startsWith("/") ? "" : this.view.root;
     setView(root, parts.join("/"), this.view.on);
+  }
+
+  // Back (-1) or forward (1) to a file this viewer showed.
+  go(by) {
+    const [from, to] = by < 0 ? [this.back, this.ahead] : [this.ahead, this.back];
+    const next = from.pop();
+    if (!next) return;
+    if (this.view) to.push(this.view);
+    this.moving = true;
+    setShared("orcha.view", { ...next, query: null, seq: Date.now() });
+  }
+
+  // A small word button in the header: PREVIEW / SOURCE, WRAP.
+  wordButton(k, id, word, tip, on, onClick) {
+    return div()
+      .id(id)
+      .flex_none()
+      .px(7)
+      .h(20)
+      .flex()
+      .items_center()
+      .rounded(4)
+      .border(2)
+      .border_color(k.line)
+      .bg(on ? k.yellow : k.paper)
+      .text_size(10.5)
+      .font_black()
+      .text_color(on ? k.chipText : k.ink)
+      .cursor_pointer()
+      .hover((s) => s.bg(k.hover))
+      .tooltip(tip)
+      .on_click((_e, cx) => {
+        onClick();
+        cx.notify();
+      })
+      .child(word);
   }
 
   stepButton(k, glyph, by, tip) {
@@ -266,33 +330,41 @@ export default class Viewer {
       .bg(k.card)
       .border_b(2)
       .border_color(k.line)
-      .child(icon("file", 14, k.ink))
-      .child(div().flex_none().font_black().text_color(k.ink).child(path.slice(slash + 1) || "no file"))
-      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(k.dim).child(slash >= 0 ? path.slice(0, slash) : ""))
-      .when(this.markdown != null, (el) =>
+      .when(this.back.length > 0, (el) =>
         el.child(
           div()
-            .id("viewer-mode")
+            .id("viewer-back")
             .flex_none()
-            .px(7)
-            .h(20)
-            .flex()
-            .items_center()
+            .px(4)
             .rounded(4)
-            .border(2)
-            .border_color(k.line)
-            .bg(k.paper)
-            .text_size(10.5)
             .font_black()
             .text_color(k.ink)
             .cursor_pointer()
             .hover((s) => s.bg(k.hover))
-            .tooltip(this.source ? "Show it as a page" : "Show its text")
+            .tooltip(`Back to ${this.back[this.back.length - 1].path.split("/").pop()}`)
             .on_click((_e, cx) => {
-              this.source = !this.source;
+              this.go(-1);
               cx.notify();
             })
-            .child(this.source ? "PREVIEW" : "SOURCE"),
+            .child("‹"),
+        ),
+      )
+      .child(icon("file", 14, k.ink))
+      .child(div().flex_none().font_black().text_color(k.ink).child(path.slice(slash + 1) || "no file"))
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(k.dim).child(slash >= 0 ? path.slice(0, slash) : ""))
+      .when(herdr020 && Boolean(this.code) && (this.markdown == null || this.source) && !this.finding, (el) =>
+        el.child(
+          this.wordButton(k, "viewer-wrap", "WRAP", this.wrap ? "Show long lines whole" : "Fold long lines", this.wrap, () => {
+            this.wrap = !this.wrap;
+            this.code.set_soft_wrap(this.wrap);
+          }),
+        ),
+      )
+      .when(this.markdown != null, (el) =>
+        el.child(
+          this.wordButton(k, "viewer-mode", this.source ? "PREVIEW" : "SOURCE", this.source ? "Show it as a page" : "Show its text", false, () => {
+            this.source = !this.source;
+          }),
         ),
       )
       .child(
@@ -391,6 +463,7 @@ export default class Viewer {
         this.openFind();
         cx.notify();
       })
+      .when(herdr020, (el) => el.on_mouse_down("back", () => this.go(-1)).on_mouse_down("forward", () => this.go(1)))
       .child(head)
       .when(Boolean(findBar), (el) => el.child(findBar))
       .when(Boolean(hits), (el) => el.child(hits))

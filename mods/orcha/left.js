@@ -31,6 +31,7 @@ import {
   openWorktree,
   shellBusy,
   portPill,
+  processOn,
 } from "./ui.js";
 import { readPaneAccounts, resumeClaude } from "./accounts-data.js";
 import { configFile } from "./paths.js";
@@ -931,7 +932,7 @@ export default class Left {
   // agent is a train on its own line, labelled by its model, with its project
   // and what it works on under it.
   process(k, allPanes, list, byPane) {
-    if (shared("orcha.process") === "off") return null;
+    if (!processOn()) return null;
     const running = allPanes.filter((p) => p.program?.agent && p.status === "working");
     const stations = this.facts.stations ?? {};
     const projectOf = new Map();

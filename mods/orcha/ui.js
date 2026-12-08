@@ -5,6 +5,18 @@
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, shared, panes, spaces, run, focused, home, props, closeOverlay, openOverlay } from "herdr";
+import * as host from "herdr";
+
+/** Herdr 0.1.20 or newer: layout options, the editor's soft wrap and indent,
+ *  and the mouse's side buttons. Older ones lack these, so callers check. */
+export const herdr020 = typeof host.layoutOptions === "function";
+
+/** A choice in layouts/orcha.json's `options` (Settings › Look), or undefined
+ *  on an older Herdr or another layout. */
+export const layoutOption = (key) => (herdr020 ? host.layoutOptions()[key] : undefined);
+
+/** PROCESS at the foot of the sidebar: the layout option, else the older shared switch. */
+export const processOn = () => layoutOption("process") ?? shared("orcha.process") !== "off";
 
 function luminance(hex) {
   const n = parseInt((hex ?? "#000000").slice(1, 7), 16);

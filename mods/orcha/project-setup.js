@@ -166,3 +166,48 @@ export const asksSetup = async () => (await readTable("orcha")).ask_setup !== fa
 
 /** Turns that on or off. Null, or why it failed. */
 export const setAsksSetup = (on) => writeKey("orcha", "ask_setup", on);
+
+// The terminal orcha's guard hook (~/.orcha/claude/hooks/orcha-guard.sh, put in
+// ~/.claude/settings.json by its installer) asks before Claude edits or runs a
+// risky git command on a branch matching repo.protected in its config.json.
+// An empty pattern turns it off; the old one waits in protected_off.
+const ORCHA_CONFIG = () => `${home()}/.config/orcha/config.json`;
+const ORCHA_GUARD = () => `${home()}/.orcha/claude/hooks/orcha-guard.sh`;
+const PROTECTED_DEFAULT = "^(release/.+|develop|main|master)$";
+
+/** Whether the guard asks on protected branches, or null without the terminal orcha. */
+export async function guardsBranches() {
+  if ((await readTextFile(ORCHA_GUARD())) == null) return null;
+  try {
+    const repo = JSON.parse((await readTextFile(ORCHA_CONFIG())) ?? "{}").repo ?? {};
+    return (repo.protected ?? PROTECTED_DEFAULT) !== "";
+  } catch {
+    return null;
+  }
+}
+
+/** Turns that on or off. Null, or why it failed. */
+export async function setGuardsBranches(on) {
+  const raw = await readTextFile(ORCHA_CONFIG());
+  let cfg;
+  try {
+    cfg = JSON.parse(raw ?? "{}");
+  } catch {
+    return "~/.config/orcha/config.json is not valid JSON.";
+  }
+  const repo = { ...(cfg.repo ?? {}) };
+  if (on) {
+    repo.protected = repo.protected_off || PROTECTED_DEFAULT;
+    delete repo.protected_off;
+  } else {
+    if (repo.protected !== "") repo.protected_off = repo.protected ?? PROTECTED_DEFAULT;
+    repo.protected = "";
+  }
+  cfg.repo = repo;
+  try {
+    await writeTextFile(ORCHA_CONFIG(), `${JSON.stringify(cfg, null, 2)}\n`, raw);
+    return null;
+  } catch {
+    return "~/.config/orcha/config.json changed meanwhile. Try again.";
+  }
+}

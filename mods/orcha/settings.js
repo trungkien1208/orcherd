@@ -7,9 +7,9 @@ import { v_flex, h_flex, Scrollbar, InputState, Input, TextView } from "gpui-bas
 import { hc, run, theme, themes, fonts, updates, telemetry, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, window, spaces, exec, home, layout, notify } from "herdr";
 import { RULES } from "./catalog.js";
 import { projectView } from "./project-view.js";
-import { readProject, writeRules, rulesIn, installSkill, asksSetup, setAsksSetup } from "./project-setup.js";
+import { readProject, writeRules, rulesIn, installSkill, asksSetup, setAsksSetup, guardsBranches, setGuardsBranches } from "./project-setup.js";
 import { configFile } from "./paths.js";
-import { fuelGauge, tokens, projectTile, raised, chip } from "./ui.js";
+import { fuelGauge, tokens, projectTile, raised, chip, layoutOption, processOn } from "./ui.js";
 import { VERSION, REPO, updateInfo, available, checkUpdate, runUpdate, restartNeeded, restartHerdr } from "./version.js";
 import { readAccounts, tokenState, needsSignIn, makeDefault, notifyError, logFailure, readDoctor, installPython, installClaude, writeDiagnostics, copyDiagnostics, fixWithAgent, moveToKeychain, unlockKeychain, openKeychainAccess, refreshFuel, addAccount, renameAccount, removeAccount, sameClaude, signIn, ACCOUNT_KINDS, readHandoff, writeHandoff, HANDOFF_DEFAULTS, isStation, stationStatus, stationProbe, stationPair, stationForget, stationAddress } from "./accounts-data.js";
 
@@ -56,6 +56,7 @@ export default class Settings {
     this.orcha = { project: null, info: null, busy: {}, failed: {}, addKind: "claude", accountTab: "local", accounts: null, active: null, icons: {} };
     cx.spawn(async (cx) => {
       this.orcha.askSetup = await asksSetup();
+      this.orcha.guard = await guardsBranches();
       cx.notify();
     });
     cx.spawn(async (cx) => {
@@ -1032,6 +1033,21 @@ export default class Settings {
         });
       })),
     );
+    const guard = this.orcha.guard;
+    if (guard != null)
+      out.child(
+        this.row(t, "Ask before touching main", "Claude asks once per chat before it edits files or commits, pushes, merges or resets on main, master, develop or release/*. Every project.", this.toggle(t, "guard-branches", guard, (_e, cx) => {
+          this.orcha.guard = !guard;
+          cx.notify();
+          cx.spawn(async (cx) => {
+            const failed = await setGuardsBranches(!guard);
+            if (!failed) return;
+            this.orcha.guard = guard;
+            notifyError({ title: "The setting was not saved", body: failed, level: "error" });
+            cx.notify();
+          });
+        })),
+      );
     return out;
   }
 
@@ -1830,18 +1846,33 @@ export default class Settings {
 
   // orcha: Layout --------------------------------------------------------
 
+  // A layout option, saved where Settings › Look saves it (settings.json
+  // `layouts.<layout>.<key>`); Herdr applies it at once.
+  setLayoutOption(key, value, cx) {
+    const name = shared("layout") ?? "orcha";
+    this.change((p) => (p.layouts = { ...(p.layouts ?? {}), [name]: { ...(p.layouts?.[name] ?? {}), [key]: value } }), cx);
+  }
+
   orchaLayout(t, cx) {
     const find = (node, id) => (node?.id === id ? node : (node?.children ?? []).map((c) => find(c, id)).find(Boolean) ?? null);
     const tree = layout();
     const right = find(tree, "right");
     const sidebar = find(tree, "sidebar");
     const width = sidebar?.size?.px ?? 300;
-    const processOn = shared("orcha.process") !== "off";
+    const process = processOn();
+    const statusBar = layoutOption("status_bar");
     return v_flex()
       .w_full()
       .child(this.heading(t, "Panels"))
       .child(this.row(t, "Right panel", "FUEL, the branch, changes, history and worktrees beside your work.", this.toggle(t, "ol-right", right ? !right.hidden : false, () => run("layout.toggle", { id: "right" }))))
-      .child(this.row(t, "PROCESS", "Running agents as trains at the foot of the sidebar.", this.toggle(t, "ol-process", processOn, () => setShared("orcha.process", processOn ? "off" : "on"))))
+      .child(
+        this.row(t, "PROCESS", "Running agents as trains at the foot of the sidebar.", this.toggle(t, "ol-process", process, (_e, cx) =>
+          layoutOption("process") === undefined ? setShared("orcha.process", process ? "off" : "on") : this.setLayoutOption("process", !process, cx),
+        )),
+      )
+      .when(statusBar !== undefined, (el) =>
+        el.child(this.row(t, "Status bar", "The focused agent, its branch and changes, and the clock, along the bottom.", this.toggle(t, "ol-status", statusBar, (_e, cx) => this.setLayoutOption("status_bar", !statusBar, cx)))),
+      )
       .child(
         this.row(t, "Sidebar width", "How much room the projects get.", this.stepper(t, "ol-width", `${width}px`, () => run("layout.resize", { id: "sidebar", px: Math.max(240, width - 20) }), () => run("layout.resize", { id: "sidebar", px: Math.min(480, width + 20) }))),
       );

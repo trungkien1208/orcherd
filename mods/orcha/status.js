@@ -24,10 +24,12 @@ export default class Status {
     cx.timer.every(20000, (cx) => cx.notify());
   }
 
-  // How long the focused agent has been in its current state.
-  stateAge(pane) {
+  // How long the focused agent has been in its current state: the core's
+  // `since` (right after a restart too), else since orcha first saw it.
+  stateAge(pane, agent) {
     if (!pane) return null;
     const now = Date.now();
+    if (typeof agent?.since === "number") return now - agent.since;
     const seen = this.since[pane.pane];
     if (!seen || seen.status !== pane.status) this.since[pane.pane] = { status: pane.status, at: now };
     return now - this.since[pane.pane].at;
@@ -101,7 +103,7 @@ export default class Status {
       .child(div().flex_1())
       .when(Boolean(facts.herdr?.all), (el) => el.child(this.herdr(k, facts.herdr)))
       .children([countChip(k, count("blocked"), "blocked"), countChip(k, count("working"), "working"), countChip(k, count("done"), "done")].filter(Boolean))
-      .when(Boolean(pane?.program?.agent), (el) => el.child(h_flex().gap(4).items_center().child(icon("clock", 12, k.barText + "99")).child(quiet(elapsed(this.stateAge(pane))))))
+      .when(Boolean(pane?.program?.agent), (el) => el.child(h_flex().gap(4).items_center().child(icon("clock", 12, k.barText + "99")).child(quiet(elapsed(this.stateAge(pane, agent))))))
       .child(div().font_black().child(clock()));
   }
 }
