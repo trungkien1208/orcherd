@@ -779,7 +779,9 @@ export async function restartOn(account) {
 
 // Claude Code writes <config folder>/sessions/<pid>.json for each running
 // chat ({ sessionId, cwd }); every account and hub folder links ~/.claude's.
-// The chat in a terminal: { id, cwd }, or null when it can't be told.
+// The chat in a terminal: { id, cwd, parked }, or null when it can't be told.
+// `parked` is the background job id when the chat was moved to one
+// (parkedJobId); that job then runs under its own session id.
 export async function paneSession(terminal, folder) {
   let pid;
   try {
@@ -792,7 +794,8 @@ export async function paneSession(terminal, folder) {
   const info = (await readJson(`${base}/sessions/${pid}.json`)) ?? (await readJson(`${home()}/.claude/sessions/${pid}.json`));
   const id = info?.pid === pid ? info.sessionId : null;
   if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) return null;
-  return { id, cwd: typeof info.cwd === "string" && info.cwd ? info.cwd : null };
+  const parked = typeof info.parkedJobId === "string" ? info.parkedJobId : null;
+  return { id, cwd: typeof info.cwd === "string" && info.cwd ? info.cwd : null, parked };
 }
 
 // The pane's own shell is in front again: its foreground process is the

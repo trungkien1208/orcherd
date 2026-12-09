@@ -8,7 +8,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, home, props, closeOverlay, openOverlay } from "herdr";
+import { exec, home, props, closeOverlay, openOverlay, readTextFile } from "herdr";
 import { paneSession } from "./accounts-data.js";
 import { script } from "./paths.js";
 import { tokens, chip, icon, modelLabel, tokensShort } from "./ui.js";
@@ -21,11 +21,28 @@ const subagents = (chat) => `${projectDir(chat.cwd)}/${chat.id}/subagents`;
  *  else the folder's subagents written last. Null when neither says. */
 export async function crewChat(terminal, cwd) {
   const chat = terminal ? await paneSession(terminal, null) : null;
+  // A chat parked in a background job goes on under the job's session id,
+  // and its subagents with it: ~/.claude/jobs/<job>/state.json names it.
+  // A job the daemon started again runs as resumeSessionId; sessionId stays
+  // the first one.
+  const job = chat?.parked ? await readJob(chat.parked) : null;
+  if (job) return { id: job.id, cwd: job.cwd ?? chat.cwd ?? cwd };
   if (chat) return { id: chat.id, cwd: chat.cwd ?? cwd };
   if (!cwd) return null;
   const r = await exec("sh", ["-c", 'ls -td -- "$1"/*/subagents 2>/dev/null | head -n 1', "sh", projectDir(cwd)]);
   const id = /([0-9a-f]{8}-[0-9a-f-]{27})\/subagents$/.exec(r.stdout.trim())?.[1];
   return id ? { id, cwd } : null;
+}
+
+async function readJob(jobId) {
+  if (!/^[0-9a-f]{8}$/.test(jobId)) return null;
+  try {
+    const s = JSON.parse((await readTextFile(`${home()}/.claude/jobs/${jobId}/state.json`)) ?? "");
+    const id = [s.resumeSessionId, s.sessionId].find((v) => /^[0-9a-f-]{36}$/.test(v ?? ""));
+    return id ? { id, cwd: typeof s.cwd === "string" && s.cwd ? s.cwd : null } : null;
+  } catch {
+    return null;
+  }
 }
 
 async function crewPy(args) {
