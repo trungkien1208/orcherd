@@ -1037,6 +1037,20 @@ def switch_claude_dir(acct, d):
         # account, or aside when no account owns it
         kc_write(kept_service(owner) if owner else unowned_service(service), account_attr, live)
     native = next((a for a in claude_accounts() if own_service(ACCOUNTS[a]) == service), None)
+    state_path = os.path.join(os.path.expanduser(d), ".claude.json")
+    # The folder's profile shows who is signed in. Read while the slot still
+    # names the account leaving: an account coming home takes the profile kept
+    # for it, not the borrower's still in the folder.
+    profile = claude_profile(acct)
+    if owner and owner == native:
+        try:
+            with open(state_path) as fh:
+                leaving = (json.load(fh) or {}).get("oauthAccount")
+        except (OSError, ValueError, AttributeError):
+            leaving = None
+        if leaving:
+            make_dir(PROFILE_DIR)
+            atomic_write(os.path.join(PROFILE_DIR, owner + ".json"), json.dumps(leaving))
     # back in its own folder it is the sign-in itself; anywhere else a copy
     kc_write(service, account_attr, source if acct == native else staggered(source))
     slots = read_slots()
@@ -1045,9 +1059,6 @@ def switch_claude_dir(acct, d):
     else:
         slots[service] = acct
     write_slots(slots)
-    # the folder's profile shows who is signed in
-    profile = claude_profile(acct)
-    state_path = os.path.join(os.path.expanduser(d), ".claude.json")
     if profile and os.path.exists(state_path):
         set_profile(state_path, profile)
     expire_fuel(acct)
