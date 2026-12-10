@@ -55,7 +55,7 @@ function items(target) {
   if (t.kind === "project") {
     return [
       ["chevron-right", "Open", () => run("space.select", { id: t.id })],
-      ["plus", "New tab", () => void openShell({ space: t.id })],
+      ["plus", "New tab", () => openShell({ space: t.id })],
       ["settings", "Rename…", () => run("space.rename", { id: t.id })],
       ["zap", "Set icon…", () => openOverlay({ mod: "orcha", props: { part: "icon", target: t }, ...ICON_OVERLAY })],
       ["user-round", "Claude account…", () => openProjectAccount(t.id)],
@@ -67,7 +67,7 @@ function items(target) {
   return [
     ["chevron-right", "Focus", () => run("pane.focus", { pane: t.pane })],
     ["settings", "Rename tab…", () => run("tab.rename", { id: t.tab })],
-    ["columns-2", "Split right", () => void openShell({ direction: "right", pane: t.pane })],
+    ["columns-2", "Split right", () => openShell({ direction: "right", pane: t.pane })],
     ["maximize-2", "Zoom", () => run("pane.zoom", { pane: t.pane })],
     null,
     ["x", "Close pane", () => closePane(t.pane), true],
@@ -216,8 +216,8 @@ export class TerminalMenu {
       ...(this.selected ? [["copy", "Copy", (cx) => cx.write_to_clipboard(this.selected)]] : []),
       ["paste", "Paste", () => run("terminal.paste")],
       null,
-      ["columns-2", "Split right", () => void openShell({ direction: "right", pane: tg.pane })],
-      ["rows-2", "Split down", () => void openShell({ direction: "down", pane: tg.pane })],
+      ["columns-2", "Split right", () => openShell({ direction: "right", pane: tg.pane })],
+      ["rows-2", "Split down", () => openShell({ direction: "down", pane: tg.pane })],
       ["maximize-2", this.pane?.zoomed ? "Unzoom" : "Zoom", () => run("pane.zoom", { pane: tg.pane })],
       ...(toProgram ? [["menu", "Use this menu on right-click", () => run("terminal.right_click", { terminal: term.address, to: "menu" })]] : []),
       ...(parent ? [["arrow-down", `Send back to ${parent.name || parent.address}`, () => run("terminal.park", { terminal: term.address })]] : []),

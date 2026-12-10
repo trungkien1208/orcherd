@@ -96,6 +96,13 @@ export default class New {
     return true;
   }
 
+  // The popup stays open until the shell is up: closing it ends this code,
+  // and openShell still waits on the project's account.
+  shell() {
+    openShell({ space: this.space?.id }).finally(() => closeOverlay(props()?.overlay));
+    return true;
+  }
+
   // The ACCOUNT page's pick: the project's account from now on, and the Claude that waited for it.
   pick(account) {
     setProjectAccount(this.space?.folder, account.id).then((failed) => {
@@ -119,7 +126,7 @@ export default class New {
     if (this.page === "agent") {
       const installed = this.agents.filter((a) => a.installed);
       return [
-        { glyph: "terminal", label: this.account ? `Shell · ${short(this.account)}` : "Shell", act: () => void openShell({ space: space?.id }) },
+        { glyph: "terminal", label: this.account ? `Shell · ${short(this.account)}` : "Shell", act: () => this.shell() },
         ...installed.flatMap((a, i) => {
           // Claude starts on the project's account; the first time, it asks which.
           const mine = a.key === "claude" && this.accounts.length > 0;

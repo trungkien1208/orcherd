@@ -549,10 +549,11 @@ const projectOfPane = (pane) => {
 export async function openShell({ space, pane, direction } = {}) {
   if (pane) {
     const argv = await projectShell(projectOfPane(pane)?.folder);
-    return run("pane.split", { direction, pane, ...(argv ? { argv } : {}) });
+    await run("pane.split", { direction, pane, ...(argv ? { argv } : {}) });
+    return;
   }
   const argv = await projectShell(spaces().find((s) => s.id === space)?.folder);
-  return run("tab.new", { ...(space ? { space } : {}), ...(argv ? { argv } : {}) });
+  await run("tab.new", { ...(space ? { space } : {}), ...(argv ? { argv } : {}) });
 }
 
 // A chat started in a Claude account's folder runs on whichever sign-in is in
