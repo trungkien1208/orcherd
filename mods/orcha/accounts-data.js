@@ -163,7 +163,7 @@ export function tokenState(a) {
 }
 
 /** Whether to offer SIGN IN: the sign-in is missing, or (no token known) no fuel could be read. */
-export const needsSignIn = (a, gauges) => (isStation(a) ? false : tokenState(a)?.signIn ?? !gauges.length);
+export const needsSignIn = (a, gauges) => (isStation(a) ? false : a.kind === "gemini" ? !a.limits?.note : tokenState(a)?.signIn ?? !gauges.length);
 
 /** Puts `id` in the main folder: every chat there moves to it within half a
  *  minute, without a restart. Null, or why it failed. */
@@ -299,9 +299,17 @@ export async function refreshFuel(fresh = false) {
   if (await stationLinked()) await exec("python3", ["-I", STATION(), "sync"]);
 }
 
-// The config folder each terminal's Claude reads (CLAUDE_CONFIG_DIR, from its
-// process), or "-" for the main one, as accounts.py takes it. One ps for all.
-async function configFolders(terminals) {
+// Claude's flag that skips every permission prompt (NEW's "bypass" row). A
+// chat started with it keeps it when it is restarted, resumed or handed off.
+export const BYPASS = "--dangerously-skip-permissions";
+// Claude renames its process to plain `claude`, so ps never shows the flag:
+// a bypass chat also starts with this in its environment, which ps does show.
+export const BYPASS_MARK = "ORCHA_BYPASS=1";
+
+// What each terminal's Claude runs with, from its process: the config folder
+// it reads (CLAUDE_CONFIG_DIR, or "-" for the main one, as accounts.py takes
+// it) and whether it skips permissions. One ps for all.
+async function claudeProcesses(terminals) {
   const pids = await Promise.all(
     terminals.map(async (t) => {
       try {
@@ -311,19 +319,29 @@ async function configFolders(terminals) {
       }
     }),
   );
-  const env = new Map();
+  const found = new Map();
   const live = pids.filter(Boolean);
   if (live.length) {
     const r = await exec("ps", ["-E", "-ww", "-o", "pid=,command=", "-p", live.join(",")]);
     for (const line of r.stdout.split("\n")) {
       const m = /^\s*(\d+)\s(.*)$/.exec(line);
-      if (m) env.set(Number(m[1]), /(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)/.exec(m[2])?.[1] ?? "-");
+      if (m) found.set(Number(m[1]), { folder: /(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)/.exec(m[2])?.[1] ?? "-", gemini: /(?:^|\s)GEMINI_CLI_HOME=(\S+)/.exec(m[2])?.[1] ?? null, bypass: /(?:^|\s)ORCHA_BYPASS=1(?:\s|$)/.test(m[2]) });
     }
   }
-  return pids.map((pid) => (pid && env.get(pid)) || "-");
+  return pids.map((pid) => (pid && found.get(pid)) || { folder: "-", gemini: null, bypass: false });
 }
 
+/** The Gemini account a terminal's Gemini runs on (its GEMINI_CLI_HOME), or null. */
+export async function geminiAccountOf(terminal) {
+  if (!terminal) return null;
+  const [{ gemini }, { list }] = await Promise.all([claudeProcesses([terminal]).then((r) => r[0]), readAccounts()]);
+  const mine = list.filter((a) => a.kind === "gemini");
+  return (gemini ? mine.find((a) => a.dir && expandHome(a.dir) === gemini) : mine.find((a) => !a.dir))?.id ?? null;
+}
+
+const configFolders = async (terminals) => (await claudeProcesses(terminals)).map((p) => p.folder);
 const configFolder = async (terminal) => (await configFolders([terminal]))[0];
+const runsBypass = async (terminal) => Boolean(terminal) && (await claudeProcesses([terminal]))[0].bypass;
 
 // The account whose sign-in is in each config folder now ("-": the main
 // one), in order; null when not known. A hub folder is its hub account's;
@@ -353,7 +371,8 @@ const holderOf = async (folder) => (await holdersOf([folder]))[0];
 export async function readPaneAccounts() {
   const claudes = panes().filter((p) => p.terminal && p.program?.key?.includes("claude"));
   if (!claudes.length) return {};
-  const folders = await configFolders(claudes.map((p) => p.terminal));
+  const procs = await claudeProcesses(claudes.map((p) => p.terminal));
+  const folders = procs.map((p) => p.folder);
   const unique = [...new Set(folders)];
   const [holders, { list, main }, projects] = await Promise.all([holdersOf(unique), readAccounts(), readProjectAccounts()]);
   const holderOf = new Map(unique.map((f, i) => [f, holders[i]]));
@@ -373,7 +392,7 @@ export async function readPaneAccounts() {
     const owner = mine ?? (folder === "-" ? list.find((a) => a.id === main) ?? null : list.find((a) => a.kind === "claude" && claudeDir(a) === folder) ?? null);
     const label = list.find((a) => a.id === id)?.label ?? id;
     const borrowed = Boolean(owner && owner.id !== id);
-    out[p.terminal] = { id, label, other: id !== main, borrowed, seat: borrowed ? owner.id : null, folder, project: mine ? project.name : null };
+    out[p.terminal] = { id, label, other: id !== main, borrowed, seat: borrowed ? owner.id : null, folder, bypass: procs[i].bypass, project: mine ? project.name : null };
   });
   return out;
 }
@@ -463,22 +482,29 @@ export async function setProjectAccount(folder, id) {
 
 /** What a shell runs to pick conversation `session` up again in config
  *  folder `folder` ("-" or none: the main one), so a chat resumed after a
- *  crash stays on its account. */
-export function resumeClaude(session, folder) {
+ *  crash stays on its account, skipping permissions again if it did. */
+export function resumeClaude(session, folder, bypass = false) {
   const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
-  if (!folder || folder === "-") return `claude --resume ${session}`;
-  if (folder.startsWith(STATION_DIR())) return `python3 -I ${q(STATION())} run ${stationIdOf(folder)} --resume ${session}`;
-  return `env CLAUDE_CONFIG_DIR=${q(folder)} claude --resume ${session}`;
+  const args = `--resume ${session}${bypass ? ` ${BYPASS}` : ""}`;
+  const mark = bypass ? `env ${BYPASS_MARK} ` : "";
+  if (!folder || folder === "-") return `${mark}claude ${args}`;
+  if (folder.startsWith(STATION_DIR())) return `${mark}python3 -I ${q(STATION())} run ${stationIdOf(folder)} ${args}`;
+  return `env CLAUDE_CONFIG_DIR=${q(folder)}${bypass ? ` ${BYPASS_MARK}` : ""} claude ${args}`;
 }
 
 /** A new chat on `account`, in a new tab (of `space`, named `name`, when
- *  given): Claude in the account's own folder, Codex and Cursor as they are.
- *  Null, or why not. */
-export async function startOn(account, { space, name } = {}) {
-  const tab = (argv) => run("tab.new", { argv, ...(space ? { space } : {}), ...(name ? { name } : {}) });
+ *  given): Claude in the account's own folder (skipping permissions when
+ *  `bypass`), Codex and Cursor as they are. Null, or why not. */
+export async function startOn(account, { space, name, bypass = false } = {}) {
+  const tab = (argv) => run("tab.new", { argv: bypass ? ["env", BYPASS_MARK, ...argv] : argv, ...(space ? { space } : {}), ...(name ? { name } : {}) });
+  const flags = bypass ? [BYPASS] : [];
   if (isStation(account)) {
     if (account.why) return `${account.label}: ${account.why}.`;
-    tab(["python3", "-I", STATION(), "run", account.stationId]);
+    tab(["python3", "-I", STATION(), "run", account.stationId, ...flags]);
+    return null;
+  }
+  if (account.kind === "gemini") {
+    tab(await geminiArgv(account));
     return null;
   }
   if (account.kind !== "claude") {
@@ -491,8 +517,42 @@ export async function startOn(account, { space, name } = {}) {
   if (why) return why;
   const dir = claudeDir(account);
   if (dir) await exec("python3", ["-I", LIMITS(), "link", account.id]);
-  tab(dir ? ["env", `CLAUDE_CONFIG_DIR=${dir}`, "claude"] : ["claude"]);
+  tab(dir ? ["env", `CLAUDE_CONFIG_DIR=${dir}`, "claude", ...flags] : ["claude", ...flags]);
   return null;
+}
+
+// A project's own shells: a terminal Orcherd opens in a project (NEW ›
+// Shell, New tab, Split) carries the project's Claude account in
+// CLAUDE_CONFIG_DIR, so `claude` typed there starts on it, as a Claude from
+// NEW does. Shells already open keep the account they started with.
+async function projectShell(folder) {
+  if (!folder) return null;
+  const id = (await readProjectAccounts())[folder];
+  if (!id) return null;
+  const account = (await readAccounts()).list.find((a) => a.id === id && a.kind === "claude" && !isStation(a));
+  const dir = account && claudeDir(account);
+  if (!dir) return null; // the main folder's account: a plain shell is on it
+  // Only looked at, never changed: a folder lent to another account would
+  // start `claude` on that one, so the shell is plain then.
+  if ((await holderOf(dir)) !== account.id) return null;
+  await exec("python3", ["-I", LIMITS(), "link", account.id]);
+  return ["env", `CLAUDE_CONFIG_DIR=${dir}`, "/bin/sh", "-c", 'exec "${SHELL:-/bin/zsh}" -l'];
+}
+
+const projectOfPane = (pane) => {
+  const tab = panes().find((p) => p.pane === pane)?.tab;
+  return spaces().find((s) => s.tabs?.some((t) => t.id === tab)) ?? null;
+};
+
+/** A shell in a new tab of project `space`, or beside `pane` (split
+ *  `direction`), on the project's Claude account (projectShell). */
+export async function openShell({ space, pane, direction } = {}) {
+  if (pane) {
+    const argv = await projectShell(projectOfPane(pane)?.folder);
+    return run("pane.split", { direction, pane, ...(argv ? { argv } : {}) });
+  }
+  const argv = await projectShell(spaces().find((s) => s.id === space)?.folder);
+  return run("tab.new", { ...(space ? { space } : {}), ...(argv ? { argv } : {}) });
 }
 
 // A chat started in a Claude account's folder runs on whichever sign-in is in
@@ -537,22 +597,26 @@ export function signIn(id) {
   run("pane.split", { direction: "right", argv: ["python3", "-I", LIMITS(), "login", id] });
 }
 
-/** The agents an account can be for. Claude accounts get a name and a folder
- *  each; Codex and Cursor sign in where their CLI keeps it, so one each. */
+/** The agents an account can be for. Claude and Gemini accounts (`many`) get
+ *  a name and a folder each; Codex and Cursor sign in where their CLI keeps
+ *  it, so one each. */
 export const ACCOUNT_KINDS = [
-  { kind: "claude", label: "Claude", cli: "claude" },
+  { kind: "claude", label: "Claude", cli: "claude", many: true },
+  { kind: "gemini", label: "Gemini", cli: "gemini", many: true },
   { kind: "codex", label: "Codex", cli: "codex" },
   { kind: "cursor", label: "Cursor", cli: "cursor-agent" },
 ];
 
 /** Adds an account to Orcherd's config.json and
- *  opens its sign-in: Claude account `name`, or the one Codex or Cursor
- *  account. Null, or why it failed. */
+ *  opens its sign-in: Claude or Gemini account `name`, or the one Codex or
+ *  Cursor account. Null, or why it failed. */
 export async function addAccount(name, kind = "claude") {
-  const one = kind !== "claude" ? ACCOUNT_KINDS.find((k) => k.kind === kind) : null;
+  const type = ACCOUNT_KINDS.find((k) => k.kind === kind);
+  if (!type) return `orcha has no ${kind} accounts.`;
+  const one = type.many ? null : type;
   const slug = accountSlug(name);
   if (!one && !slug) return "Give it a name, like personal or work.";
-  const id = one ? kind : `claude-${slug}`;
+  const id = one ? kind : `${kind}-${slug}`;
   await makeConfigDir();
   const before = await readTextFile(CONFIG());
   let config;
@@ -568,8 +632,8 @@ export async function addAccount(name, kind = "claude") {
     if (list.some((a) => a?.kind === kind)) return `${one.label} is already an account: one per computer.`;
     list.push({ id, kind, label: one.label, email: "", dir: null });
   } else {
-    if (list.some((a) => a?.id === id || a?.id?.replace(/^claude-/, "") === slug)) return `${id} is already an account.`;
-    list.push({ id, kind: "claude", label: `Claude · ${slug}`, email: "", dir: `~/.config/orcherd/claude/${slug}` });
+    if (list.some((a) => a?.kind === kind && (a?.id === id || a?.id?.replace(`${kind}-`, "") === slug))) return `${id} is already an account.`;
+    list.push({ id, kind, label: `${type.label} · ${slug}`, email: "", dir: `~/.config/orcherd/${kind}/${slug}` });
   }
   try {
     await writeTextFile(CONFIG(), `${JSON.stringify(config, null, 2)}\n`, before);
@@ -651,7 +715,16 @@ export function writeHandoff(key, value) {
 // state and where the old conversation is; the new agent opens beside the
 // old one, reads them, sums up and waits for a go.
 
-const AGENT_RUN = { claude: "claude", codex: "codex", cursor: "cursor-agent" };
+const AGENT_RUN = { claude: "claude", codex: "codex", cursor: "cursor-agent", gemini: "gemini" };
+
+// What a new chat on a Gemini account runs: its own GEMINI_CLI_HOME (the
+// default lives in ~/.gemini), with ~/.gemini's settings and chats linked in.
+async function geminiArgv(account, args = []) {
+  const dir = account.dir && expandHome(account.dir);
+  if (!dir) return ["gemini", ...args];
+  await exec("python3", ["-I", LIMITS(), "link", account.id]);
+  return ["env", `GEMINI_CLI_HOME=${dir}`, "gemini", ...args];
+}
 
 /** The agent pane people are looking at, or null. */
 export function focusedAgent() {
@@ -729,8 +802,13 @@ export async function handOff(account, { checklistFile = HANDOFF_DEFAULTS.checkl
   } catch {
     return "The notes could not be saved.";
   }
-  let argv = [command, `Read the hand-off notes in ${path}, sum up where the work stands, then wait for my go.`];
-  if (isStation(account)) {
+  const bypass = account.kind === "claude" && from.program?.key?.includes("claude") && (await runsBypass(from.terminal));
+  const ask = `Read the hand-off notes in ${path}, sum up where the work stands, then wait for my go.`;
+  let argv = [command, ask, ...(bypass ? [BYPASS] : [])];
+  if (account.kind === "gemini") {
+    // A prompt alone runs Gemini once and quits: -i keeps the chat open.
+    argv = await geminiArgv(account, ["-i", ask]);
+  } else if (isStation(account)) {
     argv = ["python3", "-I", STATION(), "run", account.stationId, ...argv.slice(1)];
   } else {
     const taken = account.kind === "claude" ? await folderTaken(account) : null;
@@ -741,7 +819,7 @@ export async function handOff(account, { checklistFile = HANDOFF_DEFAULTS.checkl
       argv = ["env", `CLAUDE_CONFIG_DIR=${dir}`, ...argv];
     }
   }
-  run("pane.split", { direction: "right", pane: from.pane, argv });
+  run("pane.split", { direction: "right", pane: from.pane, argv: bypass ? ["env", BYPASS_MARK, ...argv] : argv });
   return null;
 }
 
@@ -752,7 +830,14 @@ export async function handOff(account, { checklistFile = HANDOFF_DEFAULTS.checkl
 export async function restartOn(account) {
   const from = focusedAgent();
   if (!from?.terminal) return "Click into an agent first.";
-  if (account.kind !== "claude" || !from.program?.key?.includes("claude")) return "Restarting on another account works from Claude to Claude.";
+  if (account.kind === "gemini" && from.program?.key?.includes("gemini")) {
+    // Every Gemini account shares ~/.gemini's chats: the folder's latest goes on.
+    const dir = account.dir && expandHome(account.dir);
+    if (dir) await exec("python3", ["-I", LIMITS(), "link", account.id]);
+    const env = dir ? `env GEMINI_CLI_HOME='${dir.replace(/'/g, "'\\''")}'` : "env -u GEMINI_CLI_HOME";
+    return typeContinue(from, `${env} gemini --resume latest`);
+  }
+  if (account.kind !== "claude" || !from.program?.key?.includes("claude")) return "Restarting on another account works from Claude to Claude, and Gemini to Gemini.";
   // A hub folder sees only its own chats: the one in this pane is linked
   // across first, so it goes on there. Local to local needs nothing.
   const fromFolder = await configFolder(from.terminal);
@@ -761,11 +846,13 @@ export async function restartOn(account) {
   const chat = await paneSession(from.terminal, fromFolder);
   const cwd = chat?.cwd ?? from.cwd ?? home();
   const adopt = (to) => exec("python3", ["-I", STATION(), "adopt", fromFolder, to, cwd, ...(chat ? [chat.id] : [])]);
-  const again = chat ? `--resume ${chat.id}` : "--continue";
+  const bypass = await runsBypass(from.terminal);
+  const again = `${chat ? `--resume ${chat.id}` : "--continue"}${bypass ? ` ${BYPASS}` : ""}`;
+  const mark = bypass ? ` ${BYPASS_MARK}` : "";
   if (isStation(account)) {
     if (account.why) return `${account.label}: ${account.why}.`;
     await adopt(`${STATION_DIR()}${account.stationId}`);
-    return typeContinue(from, `python3 -I '${STATION().replace(/'/g, "'\\''")}' run ${account.stationId} ${again}`);
+    return typeContinue(from, `env${mark} python3 -I '${STATION().replace(/'/g, "'\\''")}' run ${account.stationId} ${again}`);
   }
   const taken = await folderTaken(account);
   if (taken) return taken;
@@ -774,7 +861,7 @@ export async function restartOn(account) {
   if (fromFolder.startsWith(STATION_DIR())) await adopt(dir ?? "-");
   // Typed into the pane's shell: the folder quoted, so a space or a quote in it stays a name.
   const env = dir ? `env CLAUDE_CONFIG_DIR='${dir.replace(/'/g, "'\\''")}'` : "env -u CLAUDE_CONFIG_DIR";
-  return typeContinue(from, `${env} claude ${again}`);
+  return typeContinue(from, `${env}${mark} claude ${again}`);
 }
 
 // Claude Code writes <config folder>/sessions/<pid>.json for each running
@@ -825,7 +912,7 @@ async function typeContinue(from, command) {
       gone = await shellInFront(from.terminal);
     }
   }
-  if (!gone) return "Claude didn't close in this pane, so nothing was typed. Leave it (Ctrl+C twice) and restart again.";
+  if (!gone) return "The agent didn't close in this pane, so nothing was typed. Leave it (Ctrl+C twice) and restart again.";
   const r = await hc(["send", from.terminal, command]);
   return r.code === 0 ? null : lastLine(r, "hc send failed");
 }

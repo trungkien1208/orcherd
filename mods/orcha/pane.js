@@ -9,6 +9,7 @@ import { h_flex } from "gpui-base";
 import { panes, agents, props, run, shared, setShared } from "herdr";
 import { tokens, agentColor, programIcon, ownTitle, modelOf, icon, agentFacts, stateColor, tokensShort, ago, WORD, agentTitle, closePane, shellBusy, portPill } from "./ui.js";
 import { systemOpen } from "./links.js";
+import { openShell } from "./accounts-data.js";
 
 // Where this pane's title bar is in the window, learned when the pointer
 // passes over it: the right-click menu finds the cell under the pointer in a
@@ -107,8 +108,8 @@ export default class Pane {
       .when(isAgent && showTask && Boolean(task), (el) => el.child(div().font_black().child("·")))
       .child(div().flex_1().min_w(0).truncate().when(p.focused, (el) => el.font_bold()).child(showTask ? task ?? "" : ""))
       .when(!isAgent && Boolean(p.cwd), (el) => el.child(div().max_w(240).truncate().text_color(k.chipText + "aa").child(p.cwd.replace(/^\/Users\/[^/]+/, "~"))))
-      .child(this.button(k, fg, `op-r-${id}`, "columns-2", () => run("pane.split", { direction: "right", pane: id })))
-      .child(this.button(k, fg, `op-d-${id}`, "rows-2", () => run("pane.split", { direction: "down", pane: id })))
+      .child(this.button(k, fg, `op-r-${id}`, "columns-2", () => void openShell({ direction: "right", pane: id })))
+      .child(this.button(k, fg, `op-d-${id}`, "rows-2", () => void openShell({ direction: "down", pane: id })))
       .child(this.button(k, fg, `op-z-${id}`, p.zoomed ? "minimize-2" : "maximize-2", () => run("pane.zoom", { pane: id })))
       .child(this.button(k, fg, `op-x-${id}`, "x", () => closePane(id)));
   }

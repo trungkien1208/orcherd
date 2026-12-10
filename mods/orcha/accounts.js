@@ -22,7 +22,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, closeOverlay, notify, setShared, spaces } from "herdr";
-import { readAccounts, readProjectAccounts, setProjectAccount, tokenState, notifyError, needsSignIn, refreshFuel, addAccount, renameAccount, signIn, handOff, restartOn, keepRunningOn, keepInfo, keepMovesOthers, startOn, claudeAccountOf, readHandoff, focusedAgent, readKeychain, keychainBlocks, moveToKeychain, unlockKeychain, openKeychainAccess, isStation, sameClaude } from "./accounts-data.js";
+import { readAccounts, readProjectAccounts, setProjectAccount, tokenState, notifyError, needsSignIn, refreshFuel, addAccount, renameAccount, signIn, handOff, restartOn, keepRunningOn, keepInfo, keepMovesOthers, startOn, claudeAccountOf, readHandoff, focusedAgent, readKeychain, keychainBlocks, moveToKeychain, unlockKeychain, openKeychainAccess, isStation, sameClaude, geminiAccountOf } from "./accounts-data.js";
 import { tokens, raised, chip, button, icon, fuelGauge, fuelLeft, readable, agentFacts } from "./ui.js";
 
 // The fuel left on an account by its tighter limit, or null when none was read.
@@ -94,7 +94,7 @@ export default class Accounts {
       // running would do: why not, or how many other chats move with it) and
       // the Keychain, which keep running writes.
       const [using, keep, keychain] = await Promise.all([
-        claude && from?.terminal ? claudeAccountOf(from.terminal) : null,
+        claude && from?.terminal ? claudeAccountOf(from.terminal) : key.includes("gemini") ? geminiAccountOf(from?.terminal) : null,
         claude && from ? keepInfo(from) : { why: null, others: 0 },
         list.some((a) => a.kind === "claude") ? readKeychain() : null,
       ]);
@@ -161,7 +161,7 @@ export default class Accounts {
     this.busy = "add";
     cx.notify();
     cx.spawn(async (cx) => {
-      const failed = await addAccount(name);
+      const failed = await addAccount(name, this.addKind());
       this.busy = null;
       if (failed) notifyError({ title: "The account was not added", body: failed, level: "error" });
       else {
@@ -224,7 +224,9 @@ export default class Accounts {
     // Enter on the row in use: the chat is there already.
     if (account.id === this.using) return;
     const claudeToClaude = account.kind === "claude" && from.program?.key?.includes("claude");
-    let way = claudeToClaude ? how ?? (this.mode === "ask" ? null : this.mode) : "new_pane";
+    // Gemini to Gemini: the same chat restarts on it (every Gemini account reads ~/.gemini's chats).
+    const geminiToGemini = account.kind === "gemini" && from.program?.key?.includes("gemini");
+    let way = claudeToClaude ? how ?? (this.mode === "ask" ? null : this.mode) : geminiToGemini ? "restart" : "new_pane";
     // Keep running moves every chat on this chat's folder: when others share
     // it, only RESTART moves just this one. It can't at all here (or onto a
     // hub account): ask instead, with why.
@@ -285,7 +287,7 @@ export default class Accounts {
     // While the chat borrows: the account it is at home on, one click back.
     const isHome = a.id === this.home && !inUse;
     const enter = cursor ? " ↵" : "";
-    const kindColor = a.kind === "claude" ? k.yellow : a.kind === "codex" ? k.green : a.kind === "cursor" ? k.blue : k.pink;
+    const kindColor = a.kind === "claude" ? k.yellow : a.kind === "codex" ? k.green : a.kind === "cursor" ? k.blue : a.kind === "gemini" ? k.blue : k.pink;
     const gauges = [
       fuelGauge(k, "5H", a.limits.session),
       fuelGauge(k, "WEEK", a.limits.weekly),
@@ -453,6 +455,11 @@ export default class Accounts {
       .child(box.action);
   }
 
+  // What ADD ACCOUNT adds: a Gemini account in front of a Gemini, else Claude.
+  addKind() {
+    return focusedAgent()?.program?.key?.includes("gemini") ? "gemini" : "claude";
+  }
+
   // + ADD ACCOUNT, then a name box and ADD once clicked.
   addRow(k) {
     if (!this.adding) {
@@ -489,7 +496,7 @@ export default class Accounts {
       .border(2.5)
       .border_color(k.line)
       .bg(k.card)
-      .child(chip(k, "CLAUDE", k.yellow).border(1.5).border_color(k.line))
+      .child(this.addKind() === "gemini" ? chip(k, "GEMINI", k.blue).border(1.5).border_color(k.line) : chip(k, "CLAUDE", k.yellow).border(1.5).border_color(k.line))
       .child(Input.new(this.nameInput).flex_1().min_w(0).h(28).px(8).rounded(5).border(2).border_color(k.line).bg(k.paper).text_size(12.5).text_color(k.ink))
       .child(this.busy === "add" ? div().text_size(11.5).text_color(k.dim).child("adding…") : button(k, "account-add-go", "ADD ↵", (_e, cx) => this.add(cx), { primary: true, small: true }));
   }

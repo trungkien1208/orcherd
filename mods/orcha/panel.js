@@ -14,7 +14,7 @@ import { tokens, button, icon, fuelGauge, readable, agentFacts, chip, modelLabel
 import { crewChat, readCrew, openCrewDetail, clock, activity, actionChip, modelColor } from "./crew.js";
 import { showSide } from "./sidetabs.js";
 import HandoffWatch from "./handoff-watch.js";
-import { refreshFuel, claudeAccountOf, readAccounts } from "./accounts-data.js";
+import { refreshFuel, claudeAccountOf, geminiAccountOf, readAccounts } from "./accounts-data.js";
 import { configFile, cacheFile, script } from "./paths.js";
 
 // One call: branch line, changed files, totals, last commit, the checkout's
@@ -238,7 +238,7 @@ export default class Panel {
   focusedKind() {
     const f = focused();
     const key = (f?.pane ? panes().find((p) => p.pane === f.pane) : null)?.program?.key ?? "";
-    return key.includes("codex") ? "codex" : key.includes("cursor") ? "cursor" : "claude";
+    return key.includes("codex") ? "codex" : key.includes("cursor") ? "cursor" : key.includes("gemini") ? "gemini" : "claude";
   }
 
   // The account the agent in front of you runs on (a Claude: the one in its
@@ -261,7 +261,7 @@ export default class Panel {
       // The sidebar's read of the pane's account is instant; asking the
       // process takes a few hundred ms, so only when it has none yet.
       const known = kind === "claude" ? agentFacts().accounts?.[f?.terminal] : null;
-      const pick = kind === "claude" && f?.terminal ? known?.id ?? (await claudeAccountOf(f.terminal)) : null;
+      const pick = kind === "claude" && f?.terminal ? known?.id ?? (await claudeAccountOf(f.terminal)) : kind === "gemini" ? await geminiAccountOf(f?.terminal) : null;
       const file = kind === "claude" ? "claude-active" : "selected-account";
       // A hub account isn't in config.json: its fuel comes with the hub's
       // list (tokenstation.py sync), not from a cache of ours.

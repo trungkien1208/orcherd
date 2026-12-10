@@ -1522,7 +1522,7 @@ export default class Settings {
       );
     }
     const kind = ACCOUNT_KINDS.find((k) => k.kind === this.orcha.addKind) ?? ACCOUNT_KINDS[0];
-    const claude = kind.kind === "claude";
+    const claude = Boolean(kind.many); // a named account of its own folder
     const added = !claude && (this.orcha.accounts ?? []).some((a) => a.kind === kind.kind);
     const addButton = this.orcha.busy.add
       ? div().text_size(12.5).text_color(t.dim).child("adding…")
@@ -1546,7 +1546,9 @@ export default class Settings {
             .text_size(12.5)
             .text_color(t.dim)
             .child(
-              claude
+              kind.kind === "gemini"
+                ? "Give it a name. Gemini opens beside your work: pick Login with Google, then /quit. Settings and chats are shared with the other Gemini accounts, so a chat goes on from any of them."
+                : claude
                 ? "Give it a name. A sign-in opens beside your work; your chats, settings and skills are shared with the other accounts."
                 : added
                   ? `${kind.label} is already here. It signs in where the ${kind.cli} CLI keeps it, so one ${kind.label} account per computer.`
@@ -1707,11 +1709,12 @@ export default class Settings {
     cx.notify();
     cx.spawn(async (cx) => {
       const kind = this.orcha.addKind;
-      const failed = await addAccount(kind === "claude" ? this.accountInput.value() : "", kind);
+      const many = ACCOUNT_KINDS.find((k) => k.kind === kind)?.many;
+      const failed = await addAccount(many ? this.accountInput.value() : "", kind);
       delete this.orcha.busy.add;
       if (failed) notifyError({ title: "The account was not added", body: failed, level: "error" });
       else {
-        if (kind === "claude") this.accountInput.set_value("");
+        if (many) this.accountInput.set_value("");
         notify({ title: "Sign in beside your work", body: "When it says you're in, press Enter there.", level: "success", timeout: 6000 });
         closeOverlay(props()?.overlay);
       }

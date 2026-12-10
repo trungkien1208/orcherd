@@ -17,7 +17,7 @@ You clicked. Respect. Here's everything nobody reads.
   </tr>
 </table>
 
-- 🗂 **Projects**: cards per agent (model, context, RAM in green, yellow, red). Pick an icon from ~150 emoji. Drag one to reorder. **+ NEW** › New project… opens another folder (browse or type a path), the same folder again, or a new worktree. Closing a project's last pane closes the project.
+- 🗂 **Projects**: cards per agent (model, context, RAM in green, yellow, red). Pick an icon from ~150 emoji. Drag one by its top line to reorder: its name follows the pointer, and a dashed pink gap opens in the list where it will land, above or below the project under the pointer. At the list's top edge (or over the PROJECTS line) it goes first, at its bottom edge last, and the list scrolls there; let go off the list and nothing moves. The menu beside PROJECTS sorts them: **Custom** (your order, the one a drag changes), name **A → Z** or **Z → A**, **Last used** (a project counts once it stays open 10 seconds), date created (the folder's, **newest** or **oldest** first), or **Needs you first**. A sorted list holds still while the pointer is on it, so a click never moves the project under it.
 - 🧭 **Project setup**: a project you add asks once which working rules go in its `CLAUDE.md` and which skills to install; the same list stays in **Settings › Projects**, where the asking can be turned off (`ask_setup = false` under `[orcha]` in `~/.config/orcherd/config.toml`). Not for worktrees, remote projects or several projects imported at once.
 - 🌳 **Worktrees**: projects in one repo share a card, like Orca: a line per checkout (MAIN first), **+ worktree** to branch off, right-click › Remove worktree… (the branch stays).
 - 🖥 **Shells**: a shell running something shows it (`pnpm dev`) with a running dot, in the sidebar, its title bar and its tab; the ports it serves show as `:3000`, a click opens them.
@@ -49,7 +49,7 @@ You clicked. Respect. Here's everything nobody reads.
 
 ## Accounts, switching and hand-off
 
-- **A project has its Claude account** (once you have more than one): the first Claude you start in a project from **+ NEW** asks which account, and later ones start there. **Claude account…** (`A` in NEW, or the project's right-click menu) changes it for new chats. That account is the project's own: a chat there running on any other account is BORROWED (FUEL says so), and **RETURN** in ACCOUNTS moves it back. ACCOUNTS marks it **PROJECT**; **USE FOR …** (`p`) on another account makes that one the project's. After a crash, a chat is resumed on its own account.
+- **A project has its Claude account** (once you have more than one): it shows under the project's name in the sidebar; click it to pick another. Picking opens nothing: new chats **and new shells** in the project start on it (NEW › Shell, New tab, Split), so `claude` typed by hand runs on the project's account too. Chats and shells already open stay where they are. The first Claude you start in a project from **+ NEW** asks which account, and later ones start there. **Claude account…** (`A` in NEW, or the project's right-click menu) changes it for new chats. That account is the project's own: a chat there running on any other account is BORROWED (FUEL says so), and **RETURN** in ACCOUNTS moves it back. ACCOUNTS marks it **PROJECT**; **USE FOR …** (`p`) on another account makes that one the project's. After a crash, a chat is resumed on its own account.
 - **SWITCH** moves the chat in front of you to an account. Claude to Claude asks how, unless Settings › Hand-off already says:
   - **Keep running**: same chat, no restart; Claude picks up the new sign-in within half a minute. Every chat started in the same folder moves with it. The chat borrows the account: FUEL says BORROWED, and in ACCOUNTS its own account says HOME, where **RETURN** ends the borrow.
   - **Restart**: same chat, Claude starts again on the account. Only this pane moves.
@@ -61,6 +61,8 @@ You clicked. Respect. Here's everything nobody reads.
 - **Two accounts in two projects at once?** Yes: open Claude normally in one, and in the other SWITCH with **Restart** or **New pane**.
 - **Rename** an account: `e` in ACCOUNTS, or **Rename** in Settings › Accounts. Only the name shown changes; its sign-in and chats stay.
 - **ADD ACCOUNT** (`a`): name it, sign in in the pane that opens. Chats, settings and skills are shared between accounts.
+- **Bypass**: NEW has a **Claude · bypass** row (`B`) that starts Claude with `--dangerously-skip-permissions`. The chat keeps the flag when it is restarted on another account, handed off, or resumed after a crash.
+- **Gemini accounts**: add as many as you like in Settings › Accounts (or ADD ACCOUNT in front of a Gemini). Each signs in with Google in a folder of its own (`GEMINI_CLI_HOME` under `~/.config/orcherd/gemini`), with `~/.gemini`'s settings and chats linked in. NEW has a Gemini row per account. **SWITCH** from Gemini to another Gemini account restarts the same chat there (`gemini --resume latest`). Gemini shares no plan limits, so no fuel.
 - **SIGN IN** shows when orcha can't read an account's fuel, with the reason. `r` asks every account right now.
 - **Settings › Hand-off** puts three marks on the fuel bar: ask the agent for a checklist, offer to switch, switch by itself. Kept in Orcherd's own `~/.config/orcherd/config.toml`.
 

@@ -92,3 +92,48 @@ export function moveGroup(groups, from, to, ids) {
     run("space.move", { id, index: at + 1 });
   });
 }
+
+// How the sidebar orders projects (the sort menu, shared "orcha.sort").
+// CUSTOM is Herdr's own order, the one a drag changes; the others only
+// change what is shown, so going back to CUSTOM finds it as it was.
+export const SORTS = [
+  { id: "custom", label: "Custom · drag to move", chip: "CUSTOM", glyph: "menu" },
+  { id: "name", label: "Name A → Z", chip: "A → Z", glyph: "arrow-down" },
+  { id: "name-desc", label: "Name Z → A", chip: "Z → A", glyph: "arrow-up" },
+  { id: "used", label: "Last used", chip: "LAST USED", glyph: "clock" },
+  { id: "newest", label: "Date created · newest", chip: "NEWEST", glyph: "folder" },
+  { id: "oldest", label: "Date created · oldest", chip: "OLDEST", glyph: "folder" },
+  { id: "busy", label: "Needs you first", chip: "NEEDS YOU", glyph: "zap" },
+];
+export const sortOf = (id) => SORTS.find((s) => s.id === id) ?? SORTS[0];
+
+const groupName = (g) => (g.members.find((m) => !m.info?.linked) ?? g.members[0]).space.name;
+// An agent's state, most urgent first (blocked, working, done, idle).
+const URGENT = { blocked: 4, working: 3, done: 2, idle: 1 };
+
+/** `groups` in `sort`'s order. `used`: folder → when it was last selected;
+ *  `born`: folder → when the folder was made (seconds). Ties keep CUSTOM's. */
+export function sortGroups(groups, sort, { used = {}, born = {} } = {}) {
+  const most = (g, of) => Math.max(0, ...g.members.map((m) => of(m.space) ?? 0));
+  const by = (of, dir = -1) => [...groups].sort((a, b) => dir * (most(a, of) - most(b, of)));
+  const name = (a, b) => groupName(a).localeCompare(groupName(b), undefined, { sensitivity: "base", numeric: true });
+  switch (sort) {
+    case "name":
+      return [...groups].sort(name);
+    case "name-desc":
+      return [...groups].sort((a, b) => name(b, a));
+    case "used":
+      return by((s) => used[s.folder]);
+    case "newest":
+      return by((s) => born[s.folder]);
+    case "oldest": {
+      // a folder of unknown age (another machine) goes last
+      const at = (g) => Math.min(...g.members.map((m) => born[m.space.folder] || Infinity));
+      return [...groups].sort((a, b) => (at(a) === at(b) ? 0 : at(a) < at(b) ? -1 : 1));
+    }
+    case "busy":
+      return by((s) => URGENT[s.status]);
+    default:
+      return groups;
+  }
+}

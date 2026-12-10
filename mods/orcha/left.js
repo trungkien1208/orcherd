@@ -7,7 +7,7 @@
 // other parts.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, agents, terminals, run, exec, hc, home, readTextFile, openOverlay, shared, setShared, notify } from "herdr";
 import {
   tokens,
@@ -33,15 +33,15 @@ import {
   portPill,
   processOn,
 } from "./ui.js";
-import { readPaneAccounts, resumeClaude } from "./accounts-data.js";
+import { readPaneAccounts, resumeClaude, readAccounts, readProjectAccounts } from "./accounts-data.js";
 import { configFile } from "./paths.js";
 import { systemOpen } from "./links.js";
 import { menuHeight } from "./menu.js";
 import { ICON_OVERLAY } from "./icon.js";
-import { indexSpaces, readRepo, groupSpaces, isRepo, repoKey, moveGroup } from "./repos.js";
+import { indexSpaces, readRepo, groupSpaces, isRepo, repoKey, moveGroup, sortGroups, sortOf } from "./repos.js";
 import { readProject, wasAsked, markAsked, asksSetup } from "./project-setup.js";
 import { openSetup } from "./setup.js";
-import { openNew } from "./new.js";
+import { openNew, openProjectAccount } from "./new.js";
 
 const GB = 1024 * 1024 * 1024;
 // A context this big is worth a look (orcha_usage: HEAVY_CONTEXT_TOKENS).
@@ -114,7 +114,7 @@ function contextOf(usageLine) {
 const HELPERS = /(^|\/)(gitstatusd|gitstatus)\b/;
 const SHELL = /^-?(\S*\/)?(zsh|bash|fish|sh)(\s|$)/;
 // How to pick a conversation up again.
-const RESUME = { claude: (id, folder) => resumeClaude(id, folder), codex: (id) => `codex resume ${id}` };
+const RESUME = { claude: (id, folder, bypass) => resumeClaude(id, folder, bypass), codex: (id) => `codex resume ${id}` };
 // Herdr itself: the window, and herdr-core, which runs every terminal.
 const HERDR = /(Herdr\.app\/Contents\/MacOS\/Herdr|herdr-core --hc-launchd)(\s|$)/;
 const LAUNCHERS = /^(node|nodejs|python[\d.]*|ruby|bun|deno|sh|bash|zsh|env|exec|npx)$/;
@@ -146,6 +146,25 @@ function listeningPorts(text) {
   return out;
 }
 
+// How long a project stays selected before it counts as used (Last used).
+const USED_AFTER = 10_000;
+
+// A per-viewer value kept between restarts (localStorage can be missing).
+function storedValue(key, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem(key) ?? "null") ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+function keepValue(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // only a convenience
+  }
+}
+
 // A per-viewer list kept between restarts (localStorage can be missing).
 function stored(key) {
   try {
@@ -173,8 +192,15 @@ export default class Left {
     // Agents the last run had (orcha.sessions): after a crash their terminals
     // come back as plain shells, so the first look resumes them (resumeLost).
     this.lost = { ...(shared("orcha.sessions") ?? {}) };
-    this.pressed = null; // the group a drag started on
-    this.over = null; // the group it would land on
+    this.dragging = null; // a project being dragged: { from, start, moved, over, after, slot, groups }
+    this.projectAccounts = null; // folder → its Claude account's name, with more than one account
+    this.listScroll = ScrollHandle.new(); // PROJECTS' scroll: a drag at its edge shows the end it goes to
+    this.used = storedValue("orcha.used", {}); // folder → when it was last selected
+    this.born = {}; // folder → when it was made (seconds), read for the date sorts
+    // A sorted order is taken again only while the pointer is off the list:
+    // a click (or an agent starting) never moves the project under it.
+    this.inside = false;
+    this.shown = null; // { sort, keys }: the order last shown
     // Projects showing their agents, remembered between restarts: one opens
     // when it is selected and stays open until its arrow closes it.
     this.opened = new Set(stored("orcha.opened"));
@@ -337,11 +363,11 @@ export default class Left {
     if (!lost.length) return;
     const done = new Set();
     let n = 0;
-    for (const [terminal, { kind, session, folder }] of lost) {
+    for (const [terminal, { kind, session, folder, bypass }] of lost) {
       // Two chats in one folder read as the same conversation: resume it once.
       if (!idle.has(terminal) || !RESUME[kind] || done.has(session)) continue;
       done.add(session);
-      hc(["send", terminal, RESUME[kind](session, folder)]);
+      hc(["send", terminal, RESUME[kind](session, folder, bypass)]);
       n += 1;
     }
     if (n) notify({ title: `Resumed ${n} agent${n > 1 ? "s" : ""} after the restart`, level: "info", timeout: 4000 });
@@ -374,9 +400,11 @@ export default class Left {
             if (label) models[p.terminal] = label;
             if (tool !== undefined) stations[p.terminal] = station(tool);
             if (used) contexts[p.terminal] = used;
-            // Claude's config folder too: the chat comes back on its account.
-            const folder = kind === "claude" ? shared("orcha.agents")?.accounts?.[p.terminal]?.folder : null;
-            if (session) sessions[p.terminal] = folder && folder !== "-" ? { kind, session, folder } : { kind, session };
+            // Claude's config folder too: the chat comes back on its account,
+            // and skipping permissions when it did.
+            const fact = kind === "claude" ? shared("orcha.agents")?.accounts?.[p.terminal] : null;
+            const folder = fact?.folder;
+            if (session) sessions[p.terminal] = { kind, session, ...(folder && folder !== "-" ? { folder } : {}), ...(fact?.bypass ? { bypass: true } : {}) };
           }
         });
       };
@@ -418,19 +446,134 @@ export default class Left {
   }
 
   readAccountsOf(cx) {
-    cx.spawn(async () => {
+    cx.spawn(async (cx) => {
       try {
         this.publish({ accounts: await readPaneAccounts() });
+      } catch {
+        // the last read stays
+      }
+      // Each project's Claude account, by folder: shown (and picked) on its
+      // line once there is more than one to choose from.
+      try {
+        const [{ list }, projects] = await Promise.all([readAccounts(), readProjectAccounts()]);
+        const claudes = list.filter((a) => a.kind === "claude");
+        const names = claudes.length > 1 ? Object.fromEntries(Object.entries(projects).map(([folder, id]) => [folder, claudes.find((a) => a.id === id)?.label ?? null])) : null;
+        if (JSON.stringify(names) !== JSON.stringify(this.projectAccounts)) {
+          this.projectAccounts = names;
+          cx.notify();
+        }
       } catch {
         // the last read stays
       }
     });
   }
 
+  // A project's Claude account under its name: a click picks another for
+  // its new chats and shells, and opens nothing.
+  accountChip(k, target) {
+    if (!this.projectAccounts || !target.folder) return null;
+    const label = this.projectAccounts[target.folder];
+    return this.noDrag(
+      h_flex()
+        .id(`account-${target.id}`)
+        .flex_none()
+        .gap(3)
+        .px(4)
+        .rounded(4)
+        .items_center()
+        .cursor_pointer()
+        .text_size(10.5)
+        .font_bold()
+        .text_color(label ? k.ink : k.dim)
+        .when(Boolean(label), (el) => el.bg(k.hover))
+        .when(!this.dragging?.moved, (h) => h.hover((s) => s.bg(k.line).text_color(k.paper)))
+        .when(!this.dragging?.moved, (h) => h.tooltip(label ? `New Claude chats and shells here start on ${label}: click to change` : "Pick the Claude account this project starts on"))
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          openProjectAccount(target.id);
+        })
+        .child(icon("user-round", 10))
+        .child(label ? label.split("·").pop().trim() : "account"),
+    );
+  }
+
   // Shares what was read (memory in MB, to the nearest 10) only when it changed.
   publish(part) {
     const facts = { ...(shared("orcha.agents") ?? {}), ...part };
     if (JSON.stringify(facts) !== JSON.stringify(shared("orcha.agents") ?? null)) setShared("orcha.agents", facts);
+  }
+
+  // The selected project, stamped for RECENT when it changes.
+  // A project counts as used once it stays selected USED_AFTER: going
+  // through projects on the way to another doesn't move them up.
+  noteUsed(list, cx) {
+    const folder = list.find((s) => s.active)?.folder;
+    if (!folder || folder === this.lastUsed) return;
+    this.lastUsed = folder;
+    cx.timer.after(USED_AFTER, (cx) => {
+      if (spaces().find((s) => s.active)?.folder !== folder) return;
+      this.used = { ...this.used, [folder]: Date.now() };
+      keepValue("orcha.used", this.used);
+      if (this.sort === "used") cx.notify();
+    });
+  }
+
+  get sort() {
+    return sortOf(shared("orcha.sort")).id;
+  }
+
+  // The projects in the chosen order, held while the pointer is on the list.
+  ordered(groups, cx) {
+    const sort = this.sort;
+    if (sort === "custom") return groups;
+    if (sort === "newest" || sort === "oldest") this.readBorn(groups, cx);
+    const key = (g) => (isRepo(g) ? repoKey(g) : g.members[0].space.id);
+    if (this.inside && this.shown?.sort === sort) {
+      const at = new Map(this.shown.keys.map((k, i) => [k, i]));
+      return [...groups].sort((a, b) => (at.get(key(a)) ?? 1e9) - (at.get(key(b)) ?? 1e9));
+    }
+    const sorted = sortGroups(groups, sort, { used: this.used, born: this.born });
+    this.shown = { sort, keys: sorted.map(key) };
+    return sorted;
+  }
+
+  // When each local project's folder was made, once per folder.
+  readBorn(groups, cx) {
+    const due = [...new Set(groups.flatMap((g) => g.members.map((m) => m.space)).filter((s) => !s.machine && s.folder && !(s.folder in this.born)).map((s) => s.folder))];
+    if (!due.length) return;
+    for (const f of due) this.born[f] = 0;
+    cx.spawn(async (cx) => {
+      const r = await exec("sh", ["-c", 'for f; do stat -f %B "$f" 2>/dev/null || echo 0; done', "sh", ...due]);
+      r.stdout.split("\n").slice(0, due.length).forEach((line, i) => (this.born[due[i]] = Number(line) || 0));
+      this.shown = null;
+      cx.notify();
+    });
+  }
+
+  // PROJECTS' order: a click opens the sort menu.
+  sortChip(k) {
+    const now = sortOf(this.sort);
+    const target = { kind: "sort", name: "Sort projects" };
+    return h_flex()
+      .id("orcha-sort")
+      .gap(3)
+      .px(5)
+      .py(1)
+      .items_center()
+      .rounded(4)
+      .cursor_pointer()
+      .text_size(10)
+      .font_black()
+      .text_color(this.sort === "custom" ? k.dim : k.ink)
+      .hover((s) => s.bg(k.hover).text_color(k.ink))
+      .tooltip(`Sorted: ${now.label}`)
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({ mod: "orcha", props: { part: "menu", target }, kind: "popup", at: "pointer", frame: "none", width: 230, height: menuHeight(target) });
+      })
+      .child(icon(now.glyph, 11))
+      .child(now.chip)
+      .child(icon("chevron-down", 11));
   }
 
   top(k) {
@@ -489,7 +632,7 @@ export default class Left {
       .border(pane.focused ? 2 : 0)
       .border_color(k.line)
       .when(pane.focused, (el) => el.bg(k.paper))
-      .hover((el) => (pane.focused ? el : el.bg(k.hover)))
+      .when(!this.dragging?.moved, (h) => h.hover((el) => (pane.focused ? el : el.bg(k.hover))))
       .on_click(() => run("pane.focus", { pane: pane.pane }))
       .on_mouse_down("right", this.menu({ kind: "pane", pane: pane.pane, tab: pane.tab, terminal: pane.terminal, name: title }))
       .child(
@@ -540,7 +683,7 @@ export default class Left {
       .border(pane.focused ? 2 : 0)
       .border_color(k.line)
       .when(pane.focused, (el) => el.bg(k.paper))
-      .hover((el) => (pane.focused ? el : el.bg(k.hover)))
+      .when(!this.dragging?.moved, (h) => h.hover((el) => (pane.focused ? el : el.bg(k.hover))))
       .on_click(() => run("pane.focus", { pane: pane.pane }))
       .on_mouse_down("right", this.menu({ kind: "pane", pane: pane.pane, tab: pane.tab, terminal: pane.terminal, name: title }))
       .child(
@@ -607,8 +750,8 @@ export default class Left {
         .p(3)
         .rounded(4)
         .cursor_pointer()
-        .hover((s) => s.bg(k.hover))
-        .tooltip(open ? `Hide ${what}` : `Show ${what}`)
+        .when(!this.dragging?.moved, (h) => h.hover((s) => s.bg(k.hover)))
+        .when(!this.dragging?.moved, (h) => h.tooltip(open ? `Hide ${what}` : `Show ${what}`))
         .on_click((_e, cx) => {
           cx.stop_propagation();
           this.toggle(key, cx);
@@ -635,35 +778,151 @@ export default class Left {
     });
   }
 
-  // Drag a project onto another to move it there (same machine only), its
-  // worktrees with it; a press and release on the same one runs `select`.
-  drag(el, groups, gi, select) {
-    const from = this.pressed;
+  // Drag a project by its top line to move it, same machine only, its
+  // worktrees with it. A press that moves less than 4px is a click. Over a
+  // project, the pointer's half says where it lands (above or below it) and
+  // a line shows it; let go off the list and nothing moves. Only CUSTOM is
+  // an order of yours: A–Z and RECENT say so instead of moving.
+  grab(head, gi, target, select) {
+    return head
+      .on_mouse_down("left", (e) => {
+        this.dragging = { from: gi, start: e.position, moved: false, over: null, after: false, slot: null, groups: null, target, at: null };
+      })
+      .on_click(() => select());
+  }
+
+  // A project or repo card where a dragged one can land.
+  dropTarget(el, groups, gi) {
+    const d = this.dragging;
+    const moving = Boolean(d?.moved);
     return el
       .relative()
-      .when(from === gi && this.over !== gi, (e) => e.opacity(0.5))
-      .when(from !== null && from !== gi && this.over === gi, (e) =>
-        e.child(div().absolute().left(0).right(0).h(3).rounded(2).bg(tokens().pink).when(from < gi, (l) => l.bottom(-2)).when(from > gi, (l) => l.top(-2))),
-      )
-      .on_mouse_down("left", () => {
-        this.pressed = gi;
-        this.over = gi;
-      })
-      .on_mouse_move((_e, cx) => {
-        if (this.pressed === null) return;
-        const over = groups[this.pressed]?.machine === groups[gi].machine ? gi : null;
-        if (this.over !== over) {
-          this.over = over;
-          cx.notify();
-        }
-      })
-      .on_mouse_up("left", (_e, cx) => {
-        const [start, over] = [this.pressed, this.over];
-        this.pressed = this.over = null;
-        if (start === gi) select();
-        else if (start !== null && over === gi) moveGroup(groups, start, gi, spaces().map((s) => s.id));
-        cx.notify();
-      });
+      .when(moving && d.from === gi, (e) => e.opacity(0.3))
+      .on_mouse_move((e, cx) => this.dragOver(e, groups, gi, cx));
+  }
+
+  // Where the dragged project lands: a gap opens in the list there, dashed
+  // in pink. The pointer over the gap keeps it where it is, so the list
+  // doesn't flip as the projects make room.
+  dropSlot(k, d) {
+    return h_flex()
+      .id("orcha-drop-slot")
+      .flex_none()
+      .h(42)
+      .mr(4)
+      .mb(4)
+      .px(10)
+      .gap(8)
+      .items_center()
+      .rounded(9)
+      .border(2.5)
+      .border_dashed()
+      .border_color(k.pink)
+      .bg(k.pink + "2e")
+      .text_size(12)
+      .font_black()
+      .text_color(k.ink)
+      .child(icon("arrow-down", 14, k.pink))
+      .child(div().flex_1().min_w(0).truncate().child(`Drop ${d.target.name} here`));
+  }
+
+  // The dragged project, under the pointer: its tile and name, and what
+  // letting go does.
+  ghost(k) {
+    const d = this.dragging;
+    if (!d?.moved || !d.at) return null;
+    const custom = this.sort === "custom";
+    const hint = !custom ? "sorted: pick Custom to move" : d.slot === null ? "move over a project" : "let go: it lands in the pink gap";
+    return h_flex()
+      .absolute()
+      .left(d.at.x + 14)
+      .top(d.at.y - 14)
+      .gap(7)
+      .px(7)
+      .py(4)
+      .items_center()
+      .rounded(7)
+      .border(2)
+      .max_w(230)
+      .border_color(custom ? k.pink : k.dim)
+      .bg(k.card)
+      .opacity(0.95)
+      .child(projectTile(k, d.target.name, this.icons[d.target.folder]))
+      .child(
+        v_flex()
+          .min_w(0)
+          .child(div().truncate().text_size(12.5).font_black().text_color(k.ink).child(d.target.name))
+          .child(div().text_size(10.5).text_color(custom && d.slot !== null ? k.ink : k.dim).child(hint)),
+      );
+  }
+
+  // Every move while the button is down: past 4px it is a drag, and the
+  // ghost follows the pointer.
+  dragMove(e, cx) {
+    const d = this.dragging;
+    if (!d) return;
+    if (e.pressed_button !== "left") return this.endDrag(cx);
+    if (!d.moved && Math.hypot(e.position.x - d.start.x, e.position.y - d.start.y) < 4) return;
+    d.moved = true;
+    d.at = e.local_position;
+    cx.notify();
+  }
+
+  // The drag lands at `slot` (0: first, groups.length: last), unless that
+  // is where it is already; `reveal` scrolls the list to it.
+  dragTo(slot, cx, reveal = false) {
+    const d = this.dragging;
+    if (!d?.moved || this.sort !== "custom") return;
+    const lands = slot === d.from || slot === d.from + 1 ? null : slot;
+    if (reveal) this.listScroll.scroll_to_item(slot);
+    if (d.slot === lands && d.over === null) return;
+    Object.assign(d, { slot: lands, over: null });
+    cx.notify();
+  }
+
+  // Near the list's top or bottom edge (or over the PROJECTS line): the
+  // first or last place, scrolled into view. Runs after the project's own
+  // move handler, so the edge wins.
+  dragEdge(e, cx) {
+    const d = this.dragging;
+    if (!d?.moved || !d.groups) return;
+    const edge = 28;
+    if (e.local_position.y < edge) this.dragTo(0, cx, true);
+    else if (e.local_position.y > e.bounds.height - edge) this.dragTo(d.groups.length, cx, true);
+  }
+
+  dragOver(e, groups, gi, cx) {
+    const d = this.dragging;
+    if (!d) return;
+    // Let go outside the window: no release came here.
+    if (e.pressed_button !== "left") return this.endDrag(cx);
+    if (!d.moved) {
+      if (Math.hypot(e.position.x - d.start.x, e.position.y - d.start.y) < 4) return;
+      d.moved = true;
+    }
+    const after = e.local_position.y > e.bounds.height / 2;
+    const same = groups[d.from]?.machine === groups[gi].machine;
+    const slot = !same ? null : after ? gi + 1 : gi;
+    // Its own place, just above or below itself: nothing to move.
+    const lands = slot === null || slot === d.from || slot === d.from + 1 ? null : slot;
+    if (d.over === gi && d.after === after && d.slot === lands && d.groups === groups) return;
+    Object.assign(d, { over: gi, after, slot: lands, groups });
+    cx.notify();
+  }
+
+  // The button is up (anywhere): the drag lands where its line was.
+  endDrag(cx, drop = false) {
+    const d = this.dragging;
+    this.dragging = null;
+    if (!d) return;
+    if (drop && d.moved && d.slot !== null) {
+      if (this.sort !== "custom") {
+        notify({ title: `Projects are sorted: ${sortOf(this.sort).label}`, body: "Pick Custom in the sort menu (beside PROJECTS) to drag them into your own order.", level: "info", timeout: 5000 });
+      } else {
+        moveGroup(d.groups, d.from, d.slot - (d.from < d.slot ? 1 : 0), spaces().map((s) => s.id));
+      }
+    }
+    cx.notify();
   }
 
   // How its agents are doing: needs you, running, else a dot each.
@@ -686,6 +945,8 @@ export default class Left {
   // A project's or a repo's top line: its tile (a click picks an icon), its
   // name, a line under it, how it is doing and its arrow.
   head(k, { id, target, active, sub, state, fold, menu }) {
+    // A repo with only worktrees open has no project for its main folder: no chip.
+    const account = menu ? this.accountChip(k, target) : null;
     return h_flex()
       .id(id)
       .gap(10)
@@ -694,14 +955,14 @@ export default class Left {
       .items_center()
       .rounded(8)
       .cursor_pointer()
-      .when(!active, (el) => el.hover((s) => s.bg(k.hover)))
+      .when(!this.dragging?.moved && !active, (el) => el.hover((s) => s.bg(k.hover)))
       .when(Boolean(menu), (el) => el.on_mouse_down("right", this.menu(menu)))
       .child(
         this.noDrag(
           div()
             .id(`tile-${id}`)
             .rounded(7)
-            .hover((s) => s.opacity(0.8))
+            .when(!this.dragging?.moved, (h) => h.hover((s) => s.opacity(0.8)))
             .on_click((_e, cx) => {
               cx.stop_propagation();
               openOverlay({ mod: "orcha", props: { part: "icon", target }, ...ICON_OVERLAY });
@@ -714,7 +975,16 @@ export default class Left {
           .flex_1()
           .min_w(0)
           .child(div().truncate().text_size(13.5).text_color(k.ink).when(active, (el) => el.font_black()).when(!active, (el) => el.font_semibold()).child(target.name))
-          .when(Boolean(sub), (el) => el.child(div().truncate().text_size(11.5).text_color(k.muted).child(sub))),
+          .when(Boolean(sub) || Boolean(account), (el) =>
+            el.child(
+              h_flex()
+                .gap(5)
+                .min_w(0)
+                .items_center()
+                .when(Boolean(account), (r) => r.child(account))
+                .when(Boolean(sub), (r) => r.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(k.muted).child(sub))),
+            ),
+          ),
       )
       .when(Boolean(state), (el) => el.child(state))
       .child(this.fold(k, `fold-${id}`, ...fold));
@@ -748,13 +1018,13 @@ export default class Left {
     const x = this.index.get(space.id);
     const target = { id: space.id, folder: space.folder, name: space.name };
     const sub = [space.branch, x.agents.length ? plural(x.agents.length, "agent") : null].filter(Boolean).join(" · ");
-    const head = this.drag(
+    const head = this.grab(
       this.head(k, { id: `project-${space.id}`, target, active: space.active, sub, state: this.state(k, x), fold: [space.id, "its agents"], menu: { kind: "project", ...target } }),
-      groups,
       gi,
+      target,
       () => run("space.select", { id: space.id }),
     );
-    return this.opened.has(space.id) ? this.card(k, space.active, head, this.paneList(k, x, byPane).pl(12).pr(6).pb(8)) : head;
+    return this.dropTarget(this.opened.has(space.id) ? this.card(k, space.active, head, this.paneList(k, x, byPane).pl(12).pr(6).pb(8)) : head, groups, gi);
   }
 
   // A checkout in a repo card: a branch line, how its agents are doing, and
@@ -774,7 +1044,7 @@ export default class Left {
       .border(space.active ? 2 : 0)
       .border_color(k.line)
       .when(space.active, (el) => el.bg(k.paper))
-      .when(!space.active, (el) => el.hover((s) => s.bg(k.hover)))
+      .when(!this.dragging?.moved && !space.active, (el) => el.hover((s) => s.bg(k.hover)))
       .on_click(() => run("space.select", { id: space.id }))
       .on_mouse_down("right", this.menu({ kind: "project", id: space.id, name: label, folder: space.folder, linked: info.linked }))
       .child(div().flex_none().text_size(12).text_color(k.dim).child(last ? "└" : "├"))
@@ -803,10 +1073,10 @@ export default class Left {
     const open = this.opened.has(key);
     const sub = [plural(trees, "worktree"), x.agents.length ? plural(x.agents.length, "agent") : null].filter(Boolean).join(" · ");
     const select = () => (main ? run("space.select", { id: main.id }) : run("space.new", { folder: g.info.main, machine: g.machine ?? "" }));
-    const head = this.drag(
+    const head = this.grab(
       this.head(k, { id: `repo-${lead.id}`, target, active, sub, state: open ? null : this.state(k, x), fold: [key, "its worktrees"], menu: main ? { kind: "project", ...target } : null }),
-      groups,
       gi,
+      target,
       select,
     );
     const add = h_flex()
@@ -820,24 +1090,21 @@ export default class Left {
       .font_black()
       .text_color(k.muted)
       .cursor_pointer()
-      .hover((s) => s.bg(k.hover).text_color(k.ink))
+      .when(!this.dragging?.moved, (h) => h.hover((s) => s.bg(k.hover).text_color(k.ink)))
       .on_click(() => openWorktree(lead.id, "new", this.index.get(lead.id)?.cwd))
       .child(div().w(8))
       .child(icon("plus", 13))
       .child("worktree");
-    if (!open) return this.card(k, active, head, div());
-    return this.card(
-      k,
-      active,
-      head,
-      v_flex()
-        .pl(14)
-        .pr(6)
-        .pb(8)
-        .gap(3)
-        .children(g.members.map((m, n) => this.checkout(k, m, n === g.members.length - 1, byPane)))
-        .child(add),
-    );
+    const body = open
+      ? v_flex()
+          .pl(14)
+          .pr(6)
+          .pb(8)
+          .gap(3)
+          .children(g.members.map((m, n) => this.checkout(k, m, n === g.members.length - 1, byPane)))
+          .child(add)
+      : div();
+    return this.dropTarget(this.card(k, active, head, body), groups, gi);
   }
 
   // A metro line of the four stations. The train runs on the leg between
@@ -1029,9 +1296,13 @@ export default class Left {
     const unread = new Set();
     for (const { key } of this.index.values()) if (!(key in this.git) && !this.asking.has(key)) unread.add(key);
     if (unread.size) this.readGit([...unread], cx);
-    const groups = groupSpaces(list, this.index, this.git);
+    this.noteUsed(list, cx);
+    const groups = this.ordered(groupSpaces(list, this.index, this.git), cx);
     this.openSelected(list, groups);
     const projects = groups.map((g, gi) => (isRepo(g) ? this.repo(k, g, byPane, groups, gi) : this.project(k, g.members[0].space, byPane, groups, gi)));
+    const d = this.dragging;
+    if (d) d.groups = groups;
+    if (d?.moved && this.sort === "custom" && d.slot !== null) projects.splice(d.slot, 0, this.dropSlot(k, d));
     const trains = this.process(k, allPanes, list, byPane);
     return v_flex()
       .id("orcha-left")
@@ -1040,8 +1311,22 @@ export default class Left {
       .py(8)
       .bg(k.paper)
       .text_size(13)
+      .relative()
+      .when(Boolean(this.dragging?.moved), (el) => el.cursor_grabbing())
+      .on_window_mouse_up("left", (_e, cx) => this.endDrag(cx, true))
+      .on_window_mouse_move((e, cx) => this.dragMove(e, cx))
       .child(this.top(k))
-      .child(div().px(4).pb(6).text_size(11).font_black().text_color(k.dim).child(`PROJECTS · ${projects.length}`))
+      .child(
+        h_flex()
+          .px(4)
+          .pb(6)
+          .id("orcha-projects-head")
+          .items_center()
+          .justify_between()
+          .on_mouse_move((_e, cx) => this.dragTo(0, cx, true))
+          .child(div().text_size(11).font_black().text_color(k.dim).child(`PROJECTS · ${groups.length}`))
+          .child(this.sortChip(k)),
+      )
       .child(
         v_flex()
           .id("orcha-projects")
@@ -1049,14 +1334,18 @@ export default class Left {
           .min_h(0)
           .gap(4)
           .overflow_y_scrollbar()
-          // Let go anywhere else: no move.
-          .on_mouse_up("left", (_e, cx) => {
-            this.pressed = null;
-            this.over = null;
+          .track_scroll(this.listScroll)
+          .on_mouse_move((e, cx) => this.dragEdge(e, cx))
+          .on_hover((inside, cx) => {
+            this.inside = inside;
+            if (inside) return;
+            // Off the list: a drag let go now lands nowhere, and a sorted order is taken again.
+            if (this.dragging) Object.assign(this.dragging, { over: null, slot: null });
             cx.notify();
           })
           .children(projects),
       )
-      .when(Boolean(trains), (el) => el.child(trains));
+      .when(Boolean(trains), (el) => el.child(trains))
+      .when(Boolean(this.dragging?.moved), (el) => el.child(this.ghost(k)));
   }
 }

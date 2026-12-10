@@ -7,12 +7,14 @@
 // With more than one Claude account, a project has its own: the first Claude
 // started in it asks which (the ACCOUNT page), and later ones start there.
 // "Claude account…" (A, or the project's right-click menu) changes it.
+// Claude also has a "bypass" row (B): the same chat, started with
+// --dangerously-skip-permissions.
 
 import { svg, image, div } from "gpui-kit";
 import { v_flex, InputState, Input } from "gpui-base";
 import { spaces, knownAgents, run, exec, pickFolder, props, closeOverlay, openOverlay, shared, setShared, notify } from "herdr";
 import { tokens, drawMenu, expandHome, openWorktree, fuelLeft } from "./ui.js";
-import { readAccounts, readProjectAccounts, setProjectAccount, startOn, notifyError, isStation } from "./accounts-data.js";
+import { readAccounts, readProjectAccounts, setProjectAccount, startOn, notifyError, isStation, BYPASS, BYPASS_MARK, openShell } from "./accounts-data.js";
 import { location } from "./files.js";
 import { openImport } from "./import.js";
 
@@ -24,7 +26,7 @@ const cachedAgents = (machine) => shared(KNOWN)?.[machine ?? ""] ?? shared("new-
 /** Opens NEW, on the agent page (or NEW PROJECT when no project is open). */
 export function openNew() {
   const n = cachedAgents(spaces().find((s) => s.active)?.machine).filter((a) => a.installed).length;
-  openOverlay({ mod: "orcha", props: { part: "new" }, kind: "popup", at: "pointer", frame: "none", width: 280, height: Math.min(520, Math.max(250, 120 + (n + 3) * 30)) });
+  openOverlay({ mod: "orcha", props: { part: "new" }, kind: "popup", at: "pointer", frame: "none", width: 280, height: Math.min(520, Math.max(250, 120 + (n + 4) * 30)) });
 }
 
 /** Opens NEW on the ACCOUNT page for project `space`: which Claude account its chats start on. */
@@ -52,8 +54,9 @@ export default class New {
     this.page = asked.page === "account" && this.space ? "account" : this.space ? "agent" : "project";
     this.only = this.page === "account"; // opened for the account alone: picking one closes
     this.accounts = []; // the Claude accounts, when there is more than one to choose from
+    this.geminis = []; // the Gemini accounts, when there is more than one: a row each
     this.account = null; // this project's
-    this.starting = null; // the agent row that waits for an account to be picked
+    this.starting = null; // { agent, bypass }: the Claude that waits for an account to be picked
     this.at = 0;
     this.typing = false;
     this.error = null;
@@ -77,14 +80,16 @@ export default class New {
       const [{ list }, projects] = await Promise.all([readAccounts(), readProjectAccounts()]);
       const claudes = list.filter((a) => a.kind === "claude");
       this.accounts = claudes.length > 1 ? claudes : [];
+      const geminis = list.filter((a) => a.kind === "gemini");
+      this.geminis = geminis.length > 1 ? geminis : [];
       this.account = claudes.find((a) => a.id === projects[this.space?.folder]) ?? null;
       cx.notify();
     });
   }
 
   // Claude on `account`, in a new tab of this project.
-  start(agent, account) {
-    startOn(account, { space: this.space?.id, name: agent.name }).then((failed) => {
+  start({ agent, bypass }, account) {
+    startOn(account, { space: this.space?.id, name: agent.name, bypass }).then((failed) => {
       if (failed) notifyError({ title: "The chat did not start", body: failed, level: "error", timeout: 8000 });
       closeOverlay(props()?.overlay);
     });
@@ -99,7 +104,7 @@ export default class New {
       setShared("orcha.fuelRev", Date.now()); // FUEL and the sidebar: who borrows changed
       if (this.starting) return this.start(this.starting, account);
       if (this.only) {
-        notify({ title: `${this.space?.name ?? "This project"} starts Claude on ${account.label ?? account.id}`, body: "New Claude chats start on it. Chats running on another account stay there, as BORROWED.", level: "success", timeout: 5000 });
+        notify({ title: `${this.space?.name ?? "This project"} starts Claude on ${account.label ?? account.id}`, body: "New Claude chats and new shells here start on it: open one when you want it. Chats and shells already open stay where they are.", level: "success", timeout: 6000 });
         return closeOverlay(props()?.overlay);
       }
       this.show("agent");
@@ -114,21 +119,25 @@ export default class New {
     if (this.page === "agent") {
       const installed = this.agents.filter((a) => a.installed);
       return [
-        { glyph: "terminal", label: "Shell", act: () => run("tab.new", { space: space?.id }) },
-        ...installed.map((a, i) => {
+        { glyph: "terminal", label: this.account ? `Shell · ${short(this.account)}` : "Shell", act: () => void openShell({ space: space?.id }) },
+        ...installed.flatMap((a, i) => {
           // Claude starts on the project's account; the first time, it asks which.
           const mine = a.key === "claude" && this.accounts.length > 0;
-          return {
-            glyph: a.tint ? svg(a.icon).size(14).text_color(k.ink) : image(a.icon).size(14),
-            label: mine && this.account ? `${a.name} · ${short(this.account)}` : a.name,
-            hint: i < 9 ? String(i + 1) : "",
-            act: () => {
-              if (!mine) return run("tab.new", { name: a.name, space: space?.id, argv: a.run });
-              if (this.account) return this.start(a, this.account);
-              this.starting = a;
-              return this.show("account");
-            },
+          const glyph = a.tint ? svg(a.icon).size(14).text_color(k.ink) : image(a.icon).size(14);
+          const act = (bypass) => () => {
+            if (!mine) return run("tab.new", { name: a.name, space: space?.id, argv: bypass ? ["env", BYPASS_MARK, ...a.run, BYPASS] : a.run });
+            if (this.account) return this.start({ agent: a, bypass }, this.account);
+            this.starting = { agent: a, bypass };
+            return this.show("account");
           };
+          const label = mine && this.account ? `${a.name} · ${short(this.account)}` : a.name;
+          const row = { glyph, label, hint: i < 9 ? String(i + 1) : "", act: act(false) };
+          // Gemini, with more than one account: a row each, started on it.
+          if (a.key.includes("gemini") && this.geminis.length) {
+            return this.geminis.map((g, n) => ({ glyph, label: `${a.name} · ${short(g)}`, hint: n === 0 && i < 9 ? String(i + 1) : "", act: () => this.start({ agent: a, bypass: false }, g) }));
+          }
+          if (a.key !== "claude") return [row];
+          return [row, { glyph: "zap", label: `${label} · bypass`, hint: "B", act: act(true) }];
         }),
         ...(this.accounts.length && installed.some((a) => a.key === "claude")
           ? [{ glyph: "user-round", label: this.account ? "Claude account…" : "Choose Claude account…", hint: "A", act: () => ((this.starting = null), this.show("account")) }]

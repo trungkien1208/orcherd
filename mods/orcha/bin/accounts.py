@@ -7,7 +7,7 @@ nothing of the terminal orcha, and keeps its files apart from it.
                                     one line per folder
   accounts.py switch-dir <id> <dir|->   move the Claudes reading <dir> onto that account, no restart
   accounts.py activate <id>         make that Claude account the one every default Claude uses
-  accounts.py link <id>             link ~/.claude's shared files into a Claude account's folder
+  accounts.py link <id>             link ~/.claude's (or ~/.gemini's) shared files into an account's folder
   accounts.py login <id>            sign that account in (its own folder, email filled in)
   accounts.py remove <id>           take an account off this Mac: config.json, its sign-ins, its fuel
   accounts.py free <id>             give back folders lent to/from that account whose chat is gone
@@ -23,6 +23,10 @@ Files: ~/.config/orcherd (config.json with `accounts`, which account is where)
 and ~/.cache/orcherd/limits (the fuel), the same folders as paths.js. Claude,
 Codex and Cursor found on this Mac are added to config.json by themselves,
 once each: an account removed from it stays removed.
+
+Gemini: several accounts like Claude, each in a folder of its own
+(GEMINI_CLI_HOME, with ~/.gemini's settings and chats linked in, so a chat
+resumes on any of them). Gemini CLI shares no plan limits: no fuel.
 
 Claude: Anthropic's usage endpoint, with the account's own sign-in from the
 macOS Keychain, else the .credentials.json Claude keeps when it can't write
@@ -68,6 +72,7 @@ T = {
     "err_nodata": "no limit data",
     "err_signin": "not signed in — SIGN IN",
     "err_request": "request failed",
+    "gemini_note": "Gemini CLI shares no plan limits: /stats in its chat shows usage",
 }
 
 
@@ -130,7 +135,8 @@ def state_lock():
 # ---------- accounts: config.json, plus the agents found on this Mac
 
 # herdr's agent id: its command. Plan limits exist for these three only.
-AGENTS = {"claude": ("claude", "Claude"), "codex": ("codex", "Codex"), "cursor": ("cursor-agent", "Cursor")}
+AGENTS = {"claude": ("claude", "Claude"), "codex": ("codex", "Codex"), "cursor": ("cursor-agent", "Cursor"),
+          "gemini": ("gemini", "Gemini")}
 # where agent installers put their command when it is not on PATH yet
 AGENT_DIRS = ("~/.local/bin", "~/.claude/local", "/opt/homebrew/bin", "/usr/local/bin",
               "~/.npm-global/bin", "~/.bun/bin", "~/.volta/bin", "~/.cargo/bin")
@@ -204,6 +210,9 @@ def with_detected(cfg, before):
             if kind == "claude":
                 cfg["accounts"].append({"id": "claude-main", "kind": "claude", "label": "Claude",
                                         "email": claude_email(), "dir": None})
+            elif kind == "gemini":
+                cfg["accounts"].append({"id": "gemini-main", "kind": "gemini", "label": "Gemini",
+                                        "email": "", "dir": None})
             else:
                 cfg["accounts"].append({"id": kind, "kind": kind, "label": label, "email": "", "dir": None})
         seen.append(kind)
@@ -238,6 +247,83 @@ def claude_dir(acct):
     """CLAUDE_CONFIG_DIR of a Claude account; None for the default ~/.claude."""
     d = acct.get("dir")
     return os.path.expanduser(d) if d else None
+
+
+# ---------- Gemini: one folder per account
+# Gemini CLI keeps everything in $GEMINI_CLI_HOME/.gemini (~/.gemini without
+# it). An account's folder links ~/.gemini's files in, all but the sign-in,
+# so settings, extensions and chats (tmp: what --resume reads) are shared.
+GEMINI_FOLDERS = os.path.join(CONFIG_DIR, "gemini")
+GEMINI_PRIVATE = ("oauth_creds.json", "google_accounts.json", "installation_id", "user_id")
+
+
+def gemini_dir(acct):
+    """GEMINI_CLI_HOME of a Gemini account; None for the default (~/.gemini)."""
+    return claude_dir(acct)
+
+
+def gemini_state(acct):
+    """The .gemini folder an account's Gemini reads."""
+    d = gemini_dir(acct)
+    return os.path.join(d if d else HOME, ".gemini")
+
+
+def link_gemini(target):
+    src = os.path.join(HOME, ".gemini")
+    make_dir(os.path.join(src, "tmp"))  # chats: shared even before the first one
+    own = os.path.join(target, ".gemini")
+    make_dir(own)
+    for name in os.listdir(src):
+        if name in GEMINI_PRIVATE or name.startswith(".") or ".tmp" in name:
+            continue
+        dst = os.path.join(own, name)
+        if not os.path.lexists(dst):
+            os.symlink(os.path.join(src, name), dst)
+
+
+def gemini_email(acct):
+    try:
+        with open(os.path.join(gemini_state(acct), "google_accounts.json")) as fh:
+            return (json.load(fh) or {}).get("active") or None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def gemini_signed(cfg):
+    """Signed in with Google (its creds or its account file), or set to an API
+    key or Vertex in settings.json, which need no sign-in here."""
+    state = gemini_state(cfg)
+    if os.path.exists(os.path.join(state, "oauth_creds.json")) or gemini_email(cfg):
+        return True
+    # its own settings (a link to ~/.gemini's), else ~/.gemini's before the link
+    for folder in (state, os.path.join(HOME, ".gemini")):
+        try:
+            with open(os.path.join(folder, "settings.json")) as fh:
+                auth = ((json.load(fh) or {}).get("security") or {}).get("auth") or {}
+            return auth.get("selectedType") not in (None, "oauth-personal")
+        except (OSError, ValueError, AttributeError):
+            continue
+    return False
+
+
+def gemini_limits(cfg):
+    if not gemini_signed(cfg):
+        return {"error": T["err_signin"]}
+    return {"note": T["gemini_note"]}
+
+
+def remove_gemini_folder(d):
+    """A Gemini account's own folder under ~/.config/orcherd/gemini: the links
+    go (never what they point at), then the folder with its sign-in."""
+    real = os.path.realpath(d)
+    if not real.startswith(os.path.realpath(GEMINI_FOLDERS) + os.sep) or not os.path.isdir(real):
+        return
+    own = os.path.join(real, ".gemini")
+    for name in os.listdir(own) if os.path.isdir(own) else []:
+        p = os.path.join(own, name)
+        if os.path.islink(p):
+            os.unlink(p)
+    shutil.rmtree(real)
 
 
 # ---------- one Claude sign-in for every default session
@@ -698,7 +784,7 @@ def cursor_limits(_cfg):
                                             api=f"{plan.get('apiPercentUsed') or 0:.0f}")}
 
 
-FETCH = {"claude": claude_limits, "codex": codex_limits, "cursor": cursor_limits}
+FETCH = {"claude": claude_limits, "codex": codex_limits, "cursor": cursor_limits, "gemini": gemini_limits}
 
 
 def read_cache(path):
@@ -1012,9 +1098,11 @@ def publish_sign_in(acct):
 def env_for(acct):
     env = dict(os.environ)
     env.pop("CLAUDE_CONFIG_DIR", None)
-    d = claude_dir(ACCOUNTS[acct]) if ACCOUNTS[acct]["kind"] == "claude" else None
+    env.pop("GEMINI_CLI_HOME", None)
+    kind = ACCOUNTS[acct]["kind"]
+    d = claude_dir(ACCOUNTS[acct]) if kind in ("claude", "gemini") else None
     if d:
-        env["CLAUDE_CONFIG_DIR"] = d
+        env["CLAUDE_CONFIG_DIR" if kind == "claude" else "GEMINI_CLI_HOME"] = d
     return env
 
 
@@ -1028,6 +1116,8 @@ def email(acct):
             if acct == active_claude() and not claude_dir(cfg):
                 return claude_email() or None
             return (claude_profile(acct) or {}).get("emailAddress")
+        if cfg["kind"] == "gemini":
+            return gemini_email(cfg)
         if cfg["kind"] == "cursor":
             with open(os.path.join(HOME, ".cursor", "cli-config.json")) as fh:
                 return (json.load(fh).get("authInfo") or {}).get("email")
@@ -1161,6 +1251,9 @@ def cmd_remove(acct):
                 kept = remove_folder(d)
             except OSError:
                 kept = os.path.expanduser(d)
+    if cfg["kind"] == "gemini" and gemini_dir(cfg):
+        with contextlib.suppress(OSError):
+            remove_gemini_folder(gemini_dir(cfg))
     for suffix in (".json", ".token.json", ".json.retry", ".json.lock"):
         with contextlib.suppress(OSError):
             os.remove(os.path.join(CACHE_DIR, acct + suffix))
@@ -1283,6 +1376,7 @@ def cmd_login(acct):
           else "\033[2m  Your browser opens.\033[0m\n")
     done = None
     before = None
+    gemini_aside = None
     # closing the pane ends the sign-in: undo, as for any other unfinished one
     signal.signal(signal.SIGHUP, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
@@ -1294,6 +1388,20 @@ def cmd_login(acct):
                 before = (read_text(ACTIVE_FILE), read_text(SLOTS_FILE))
                 prepare_sign_in(acct)
             cmd = ["claude", "auth", "login"] + (["--email", shown] if shown else [])
+        elif cfg["kind"] == "gemini":
+            # Gemini CLI signs in from its own chat: Login with Google, then /quit.
+            # The old sign-in goes aside, so Gemini asks again; it comes
+            # back below when no new one was made (cancelled, pane closed).
+            d = gemini_dir(cfg)
+            if d:
+                link_gemini(d)
+                creds = os.path.join(d, ".gemini", "oauth_creds.json")
+                with contextlib.suppress(FileNotFoundError):
+                    os.replace(creds, creds + ".before")
+                gemini_aside = creds
+            print("\033[2m  Gemini opens: pick Login with Google. Once it says you are signed in,\n"
+                  "  type /quit.\033[0m\n")
+            cmd = ["gemini"]
         else:
             cmd = [AGENTS[cfg["kind"]][0], "login"]
         path = agent_path(cmd[0])
@@ -1305,6 +1413,11 @@ def cmd_login(acct):
     except KeyboardInterrupt:
         done = None
     finally:
+        if gemini_aside and os.path.exists(gemini_aside + ".before"):
+            if os.path.exists(gemini_aside):
+                os.remove(gemini_aside + ".before")
+            else:
+                os.replace(gemini_aside + ".before", gemini_aside)
         if before is not None:
             with state_lock():
                 if done is not None and done.returncode == 0:
@@ -1634,7 +1747,7 @@ def main():
     elif cmd == "link" and len(args) > 1 and args[1] in ACCOUNTS:
         d = claude_dir(ACCOUNTS[args[1]])
         if d:
-            link_shared(d)
+            (link_gemini if ACCOUNTS[args[1]]["kind"] == "gemini" else link_shared)(d)
     elif cmd == "login" and len(args) > 1 and args[1] in ACCOUNTS:
         cmd_login(args[1])
     elif cmd == "keychain":
