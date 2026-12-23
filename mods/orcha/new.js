@@ -14,7 +14,7 @@ import { svg, image, div } from "gpui-kit";
 import { v_flex, InputState, Input } from "gpui-base";
 import { spaces, knownAgents, run, exec, pickFolder, props, closeOverlay, openOverlay, shared, setShared, notify } from "herdr";
 import { tokens, drawMenu, expandHome, openWorktree, fuelLeft } from "./ui.js";
-import { readAccounts, readProjectAccounts, setProjectAccount, startOn, notifyError, isStation, BYPASS, BYPASS_MARK, openShell } from "./accounts-data.js";
+import { readAccounts, readProjectAccounts, setProjectAccount, startOn, notifyError, isStation, BYPASS, BYPASS_MARK, openShell, shellFollows } from "./accounts-data.js";
 import { location } from "./files.js";
 import { openImport } from "./import.js";
 
@@ -105,13 +105,15 @@ export default class New {
 
   // The ACCOUNT page's pick: the project's account from now on, and the Claude that waited for it.
   pick(account) {
-    setProjectAccount(this.space?.folder, account.id).then((failed) => {
+    setProjectAccount(this.space?.folder, account.id).then(async (failed) => {
       if (failed) return notifyError({ title: "The account was not saved", body: failed, level: "error" });
       this.account = account;
       setShared("orcha.fuelRev", Date.now()); // FUEL and the sidebar: who borrows changed
       if (this.starting) return this.start(this.starting, account);
+      const stayed = await shellFollows(this.space?.folder, account);
+      if (stayed) notifyError({ title: "The shell in front kept its account", body: stayed, level: "error" });
       if (this.only) {
-        notify({ title: `${this.space?.name ?? "This project"} starts Claude on ${account.label ?? account.id}`, body: "New Claude chats and new shells here start on it: open one when you want it. Chats and shells already open stay where they are.", level: "success", timeout: 6000 });
+        notify({ title: `${this.space?.name ?? "This project"} starts Claude on ${account.label ?? account.id}`, body: "New Claude chats and new shells here start on it: open one when you want it. The shell in front moves too; other chats and shells already open stay where they are.", level: "success", timeout: 6000 });
         return closeOverlay(props()?.overlay);
       }
       this.show("agent");

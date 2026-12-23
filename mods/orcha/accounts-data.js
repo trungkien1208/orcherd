@@ -302,23 +302,24 @@ export async function refreshFuel(fresh = false) {
 // Claude's flag that skips every permission prompt (NEW's "bypass" row). A
 // chat started with it keeps it when it is restarted, resumed or handed off.
 export const BYPASS = "--dangerously-skip-permissions";
-// Claude renames its process to plain `claude`, so ps never shows the flag:
-// a bypass chat also starts with this in its environment, which ps does show.
+// Claude can rename its process to plain `claude`, which hides the flag: a
+// bypass chat also starts with this in its environment, which ps does show.
 export const BYPASS_MARK = "ORCHA_BYPASS=1";
 
 // What each terminal's Claude runs with, from its process: the config folder
 // it reads (CLAUDE_CONFIG_DIR, or "-" for the main one, as accounts.py takes
 // it) and whether it skips permissions. One ps for all.
 async function claudeProcesses(terminals) {
-  const pids = await Promise.all(
+  const fronts = await Promise.all(
     terminals.map(async (t) => {
       try {
-        return JSON.parse((await hc(["get", "--json", t])).stdout).foreground?.pid ?? null;
+        return JSON.parse((await hc(["get", "--json", t])).stdout).foreground ?? null;
       } catch {
         return null;
       }
     }),
   );
+  const pids = fronts.map((f) => f?.pid ?? null);
   const found = new Map();
   const live = pids.filter(Boolean);
   if (live.length) {
@@ -328,7 +329,11 @@ async function claudeProcesses(terminals) {
       if (m) found.set(Number(m[1]), { folder: /(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)/.exec(m[2])?.[1] ?? "-", gemini: /(?:^|\s)GEMINI_CLI_HOME=(\S+)/.exec(m[2])?.[1] ?? null, bypass: /(?:^|\s)ORCHA_BYPASS=1(?:\s|$)/.test(m[2]) });
     }
   }
-  return pids.map((pid) => (pid && found.get(pid)) || { folder: "-", gemini: null, bypass: false });
+  // The flag itself, when someone typed it: that chat has no mark.
+  return pids.map((pid, i) => {
+    const p = (pid && found.get(pid)) || { folder: "-", gemini: null, bypass: false };
+    return { ...p, bypass: p.bypass || Boolean(fronts[i]?.argv?.includes(BYPASS)) };
+  });
 }
 
 /** The Gemini account a terminal's Gemini runs on (its GEMINI_CLI_HOME), or null. */
@@ -341,7 +346,8 @@ export async function geminiAccountOf(terminal) {
 
 const configFolders = async (terminals) => (await claudeProcesses(terminals)).map((p) => p.folder);
 const configFolder = async (terminal) => (await configFolders([terminal]))[0];
-const runsBypass = async (terminal) => Boolean(terminal) && (await claudeProcesses([terminal]))[0].bypass;
+/** Whether a terminal's Claude skips permission prompts. */
+export const runsBypass = async (terminal) => Boolean(terminal) && (await claudeProcesses([terminal]))[0].bypass;
 
 // The account whose sign-in is in each config folder now ("-": the main
 // one), in order; null when not known. A hub folder is its hub account's;
@@ -383,7 +389,11 @@ export async function readPaneAccounts() {
   claudes.forEach((p, i) => {
     const folder = folders[i];
     const id = holderOf.get(folder);
-    if (!id) return;
+    if (!id) {
+      // Whose sign-in it is can't be told; that it skips permissions still shows.
+      if (procs[i].bypass) out[p.terminal] = { folder, bypass: true };
+      return;
+    }
     // The chat's home: its project's account when the project has one (any
     // other account in that project is borrowed, however the chat got on
     // it); else whose the config folder is, the default's for the main one.
@@ -480,16 +490,42 @@ export async function setProjectAccount(folder, id) {
   return null;
 }
 
-/** What a shell runs to pick conversation `session` up again in config
- *  folder `folder` ("-" or none: the main one), so a chat resumed after a
- *  crash stays on its account, skipping permissions again if it did. */
-export function resumeClaude(session, folder, bypass = false) {
-  const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+const quoted = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+
+// A pane stays on the account its chat was on: after Claude quits, `claude`
+// typed there starts on that account again, not on the one the shell opened
+// with or the default. Two ways, by who starts Claude:
+
+// Typed into shell `shell` (its name): the account is set in the shell itself.
+// `dir`: the account's folder, null for the main one.
+function shellAccount(shell, dir) {
+  if (shell === "fish") return dir ? `set -gx CLAUDE_CONFIG_DIR ${quoted(dir)}` : "set -e CLAUDE_CONFIG_DIR";
+  if (["zsh", "bash", "sh", "dash", "ksh"].includes(shell)) return dir ? `export CLAUDE_CONFIG_DIR=${quoted(dir)}` : "unset CLAUDE_CONFIG_DIR";
+  return null; // a shell with another syntax: only the chat gets the account
+}
+
+function typedClaude(shell, dir, args = "", bypass = false) {
+  const set = shellAccount(shell, dir);
+  const env = set ? "" : dir ? ` CLAUDE_CONFIG_DIR=${quoted(dir)}` : " -u CLAUDE_CONFIG_DIR";
+  return `${set ? `${set}; ` : ""}env${env}${bypass ? ` ${BYPASS_MARK}` : ""} claude${args ? ` ${args}` : ""}`;
+}
+
+// The argv of a new tab or pane: a shell with the account follows `argv`.
+// `set -m` puts the agent in front as a job of its own, as a shell does: Herdr
+// and Ctrl+C see the agent, not this sh. Anything only the chat may have (the
+// bypass mark) belongs in `argv`.
+const paneOn = (dir, argv) => ["env", `CLAUDE_CONFIG_DIR=${dir}`, "/bin/sh", "-c", 'set -m; "$@"; exec "${SHELL:-/bin/zsh}" -l', "sh", ...argv];
+
+/** Types what picks conversation `session` up again in config folder `folder`
+ *  ("-" or none: the main one) into `terminal`'s shell, so a chat resumed
+ *  after a crash stays on its account, skipping permissions again if it did. */
+export async function resumeClaude(terminal, session, folder, bypass = false) {
   const args = `--resume ${session}${bypass ? ` ${BYPASS}` : ""}`;
-  const mark = bypass ? `env ${BYPASS_MARK} ` : "";
-  if (!folder || folder === "-") return `${mark}claude ${args}`;
-  if (folder.startsWith(STATION_DIR())) return `${mark}python3 -I ${q(STATION())} run ${stationIdOf(folder)} ${args}`;
-  return `env CLAUDE_CONFIG_DIR=${q(folder)}${bypass ? ` ${BYPASS_MARK}` : ""} claude ${args}`;
+  const hub = folder?.startsWith(STATION_DIR());
+  const command = hub
+    ? `env${bypass ? ` ${BYPASS_MARK}` : ""} python3 -I ${quoted(STATION())} run ${stationIdOf(folder)} ${args}`
+    : typedClaude(await shellInFront(terminal), folder && folder !== "-" ? folder : null, args, bypass);
+  return hc(["send", terminal, command]);
 }
 
 /** A new chat on `account`, in a new tab (of `space`, named `name`, when
@@ -517,8 +553,55 @@ export async function startOn(account, { space, name, bypass = false } = {}) {
   if (why) return why;
   const dir = claudeDir(account);
   if (dir) await exec("python3", ["-I", LIMITS(), "link", account.id]);
-  tab(dir ? ["env", `CLAUDE_CONFIG_DIR=${dir}`, "claude", ...flags] : ["claude", ...flags]);
+  const claude = [...(bypass ? ["env", BYPASS_MARK] : []), "claude", ...flags];
+  run("tab.new", { argv: dir ? paneOn(dir, claude) : claude, ...(space ? { space } : {}), ...(name ? { name } : {}) });
   return null;
+}
+
+/** The pane people are looking at when it is a shell at its prompt on this
+ *  Mac: { pane, terminal }, else null. */
+export function focusedShell() {
+  const f = focused();
+  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
+  return pane?.terminal && pane.program?.shell && !pane.terminal.includes("/") ? { pane: pane.pane, terminal: pane.terminal } : null;
+}
+
+// Types `command(shell)` at a shell's prompt; Ctrl+C first drops a half-typed line.
+async function typeAtPrompt(terminal, command) {
+  const shell = await shellInFront(terminal);
+  if (!shell) return "This terminal is busy, so nothing was typed.";
+  const line = command(shell);
+  if (!line) return null;
+  await hc(["keys", terminal, "ctrl+c"]);
+  await pause(0.2);
+  const r = await hc(["send", terminal, line]);
+  return r.code === 0 ? null : lastLine(r, "hc send failed");
+}
+
+/** A new chat on `account` in the shell in front, which stays on that account
+ *  afterwards; in a new tab when no shell is in front, or for another kind of
+ *  agent. Null, or why not. */
+export async function startHere(account, { bypass = false } = {}) {
+  const shell = focusedShell();
+  if (!shell || account.kind !== "claude" || isStation(account)) return startOn(account, { bypass });
+  const why = await folderTaken(account);
+  if (why) return why;
+  const dir = claudeDir(account);
+  if (dir) await exec("python3", ["-I", LIMITS(), "link", account.id]);
+  return typeAtPrompt(shell.terminal, (name) => typedClaude(name, dir, bypass ? BYPASS : "", bypass));
+}
+
+/** The shell in front goes to its project's new account, so `claude` typed
+ *  there next starts on it. Nothing when the pane in front is not a shell of
+ *  project `folder`. Null, or why it stayed. */
+export async function shellFollows(folder, account) {
+  const shell = focusedShell();
+  if (!shell || account.kind !== "claude" || isStation(account) || projectOfPane(shell.pane)?.folder !== folder) return null;
+  const why = await folderTaken(account);
+  if (why) return why;
+  const dir = claudeDir(account);
+  if (dir) await exec("python3", ["-I", LIMITS(), "link", account.id]);
+  return typeAtPrompt(shell.terminal, (name) => shellAccount(name, dir));
 }
 
 // A project's own shells: a terminal Orcherd opens in a project (NEW ›
@@ -530,11 +613,11 @@ async function projectShell(folder) {
   const id = (await readProjectAccounts())[folder];
   if (!id) return null;
   const account = (await readAccounts()).list.find((a) => a.id === id && a.kind === "claude" && !isStation(a));
-  const dir = account && claudeDir(account);
+  // Still lent to a running chat: `claude` would start on that chat's account
+  // there, so the shell is plain then.
+  if (!account || (await folderTaken(account))) return null;
+  const dir = claudeDir(account);
   if (!dir) return null; // the main folder's account: a plain shell is on it
-  // Only looked at, never changed: a folder lent to another account would
-  // start `claude` on that one, so the shell is plain then.
-  if ((await holderOf(dir)) !== account.id) return null;
   await exec("python3", ["-I", LIMITS(), "link", account.id]);
   return ["env", `CLAUDE_CONFIG_DIR=${dir}`, "/bin/sh", "-c", 'exec "${SHELL:-/bin/zsh}" -l'];
 }
@@ -787,8 +870,9 @@ function claudeDir(account) {
 }
 
 /** Moves the focused agent's chat to `account`: notes, then the account's
- *  agent beside it, told to read them. Null, or why it failed. */
-export async function handOff(account, { checklistFile = HANDOFF_DEFAULTS.checklist_file } = {}) {
+ *  agent beside it, told to read them. `bypass` as restartOn has it. Null, or
+ *  why it failed. */
+export async function handOff(account, { checklistFile = HANDOFF_DEFAULTS.checklist_file, bypass: wanted } = {}) {
   const from = focusedAgent();
   if (!from) return "Click into an agent first: its chat is what moves.";
   if (isStation(account) && account.why) return `${account.label}: ${account.why}.`;
@@ -803,32 +887,34 @@ export async function handOff(account, { checklistFile = HANDOFF_DEFAULTS.checkl
   } catch {
     return "The notes could not be saved.";
   }
-  const bypass = account.kind === "claude" && from.program?.key?.includes("claude") && (await runsBypass(from.terminal));
+  const bypass = account.kind === "claude" && (wanted ?? (from.program?.key?.includes("claude") && (await runsBypass(from.terminal))));
   const ask = `Read the hand-off notes in ${path}, sum up where the work stands, then wait for my go.`;
-  let argv = [command, ask, ...(bypass ? [BYPASS] : [])];
+  const mark = bypass ? ["env", BYPASS_MARK] : [];
+  let argv = [...mark, command, ask, ...(bypass ? [BYPASS] : [])];
   if (account.kind === "gemini") {
     // A prompt alone runs Gemini once and quits: -i keeps the chat open.
     argv = await geminiArgv(account, ["-i", ask]);
   } else if (isStation(account)) {
-    argv = ["python3", "-I", STATION(), "run", account.stationId, ...argv.slice(1)];
+    argv = [...mark, "python3", "-I", STATION(), "run", account.stationId, ask, ...(bypass ? [BYPASS] : [])];
   } else {
     const taken = account.kind === "claude" ? await folderTaken(account) : null;
     if (taken) return taken;
     const dir = account.kind === "claude" ? claudeDir(account) : null;
     if (dir) {
       await exec("python3", ["-I", LIMITS(), "link", account.id]);
-      argv = ["env", `CLAUDE_CONFIG_DIR=${dir}`, ...argv];
+      argv = paneOn(dir, argv);
     }
   }
-  run("pane.split", { direction: "right", pane: from.pane, argv: bypass ? ["env", BYPASS_MARK, ...argv] : argv });
+  run("pane.split", { direction: "right", pane: from.pane, argv });
   return null;
 }
 
 /** Same pane, same chat, the agent restarted on `account` (orcha's
  *  SwitchMode::Restart): stops Claude and continues the folder's latest
  *  conversation on the account. It needs the account in a folder of its own
- *  (restart_folder in actions.rs): its sign-in may be set aside. */
-export async function restartOn(account) {
+ *  (restart_folder in actions.rs): its sign-in may be set aside. `bypass`:
+ *  whether it skips permissions from now on; left out, it stays as it was. */
+export async function restartOn(account, { bypass: wanted } = {}) {
   const from = focusedAgent();
   if (!from?.terminal) return "Click into an agent first.";
   if (account.kind === "gemini" && from.program?.key?.includes("gemini")) {
@@ -836,7 +922,7 @@ export async function restartOn(account) {
     const dir = account.dir && expandHome(account.dir);
     if (dir) await exec("python3", ["-I", LIMITS(), "link", account.id]);
     const env = dir ? `env GEMINI_CLI_HOME='${dir.replace(/'/g, "'\\''")}'` : "env -u GEMINI_CLI_HOME";
-    return typeContinue(from, `${env} gemini --resume latest`);
+    return typeContinue(from, () => `${env} gemini --resume latest`);
   }
   if (account.kind !== "claude" || !from.program?.key?.includes("claude")) return "Restarting on another account works from Claude to Claude, and Gemini to Gemini.";
   // A hub folder sees only its own chats: the one in this pane is linked
@@ -847,22 +933,19 @@ export async function restartOn(account) {
   const chat = await paneSession(from.terminal, fromFolder);
   const cwd = chat?.cwd ?? from.cwd ?? home();
   const adopt = (to) => exec("python3", ["-I", STATION(), "adopt", fromFolder, to, cwd, ...(chat ? [chat.id] : [])]);
-  const bypass = await runsBypass(from.terminal);
+  const bypass = wanted ?? (await runsBypass(from.terminal));
   const again = `${chat ? `--resume ${chat.id}` : "--continue"}${bypass ? ` ${BYPASS}` : ""}`;
-  const mark = bypass ? ` ${BYPASS_MARK}` : "";
   if (isStation(account)) {
     if (account.why) return `${account.label}: ${account.why}.`;
     await adopt(`${STATION_DIR()}${account.stationId}`);
-    return typeContinue(from, `env${mark} python3 -I '${STATION().replace(/'/g, "'\\''")}' run ${account.stationId} ${again}`);
+    return typeContinue(from, () => `env${bypass ? ` ${BYPASS_MARK}` : ""} python3 -I ${quoted(STATION())} run ${account.stationId} ${again}`);
   }
   const taken = await folderTaken(account);
   if (taken) return taken;
   const dir = claudeDir(account);
   if (dir) await exec("python3", ["-I", LIMITS(), "link", account.id]);
   if (fromFolder.startsWith(STATION_DIR())) await adopt(dir ?? "-");
-  // Typed into the pane's shell: the folder quoted, so a space or a quote in it stays a name.
-  const env = dir ? `env CLAUDE_CONFIG_DIR='${dir.replace(/'/g, "'\\''")}'` : "env -u CLAUDE_CONFIG_DIR";
-  return typeContinue(from, `${env}${mark} claude ${again}`);
+  return typeContinue(from, (shell) => typedClaude(shell, dir, again, bypass));
 }
 
 // Claude Code writes <config folder>/sessions/<pid>.json for each running
@@ -886,24 +969,30 @@ export async function paneSession(terminal, folder) {
   return { id, cwd: typeof info.cwd === "string" && info.cwd ? info.cwd : null, parked };
 }
 
-// The pane's own shell is in front again: its foreground process is the
-// terminal's first one. False when it can't be read.
+// The name of the shell in front of a terminal ("zsh"), or null while a
+// program runs or when it can't be read. Not always the terminal's first
+// process: a project's shell and the one after a chat run inside another.
 async function shellInFront(terminal) {
   try {
     const t = JSON.parse((await hc(["get", "--json", terminal])).stdout);
-    return t.foreground?.pid != null && t.foreground.pid === t.pid;
+    const f = t.foreground;
+    if (f?.pid == null) return null;
+    const name = (f.name ?? "").replace(/^-/, "") || "sh";
+    // A shell with more than flags runs a script: a program, not a prompt.
+    const prompt = /^(zsh|bash|sh|dash|ksh|fish|nu)$/.test(name) && (f.argv ?? []).slice(1).every((a) => a.startsWith("-"));
+    return f.pid === t.pid || prompt ? name : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-/** Ctrl+C twice leaves Claude Code; then the shell runs `command`. Null, or why not.
+/** Ctrl+C twice leaves Claude Code; then the shell runs `command(shell)`. Null, or why not.
  *  It waits for the shell to be in front, not a fixed time: Claude can take
  *  longer to close, and the command typed before that lands in its chat box.
  *  Ctrl+C goes again while Claude stays: the first press may only clear a
  *  half-typed prompt or stop a turn. Nothing is typed if Claude never leaves. */
 async function typeContinue(from, command) {
-  let gone = false;
+  let gone = null;
   for (let round = 0; round < 3 && !gone; round++) {
     await hc(["keys", from.terminal, "ctrl+c"]);
     await pause(0.4);
@@ -914,7 +1003,7 @@ async function typeContinue(from, command) {
     }
   }
   if (!gone) return "The agent didn't close in this pane, so nothing was typed. Leave it (Ctrl+C twice) and restart again.";
-  const r = await hc(["send", from.terminal, command]);
+  const r = await hc(["send", from.terminal, command(gone)]);
   return r.code === 0 ? null : lastLine(r, "hc send failed");
 }
 

@@ -24,6 +24,7 @@ import {
   agentFacts,
   pill,
   projectTile,
+  readable,
   ago,
   RANK,
   agentTitle,
@@ -114,7 +115,7 @@ function contextOf(usageLine) {
 const HELPERS = /(^|\/)(gitstatusd|gitstatus)\b/;
 const SHELL = /^-?(\S*\/)?(zsh|bash|fish|sh)(\s|$)/;
 // How to pick a conversation up again.
-const RESUME = { claude: (id, folder, bypass) => resumeClaude(id, folder, bypass), codex: (id) => `codex resume ${id}` };
+const RESUME = { claude: resumeClaude, codex: (terminal, id) => hc(["send", terminal, `codex resume ${id}`]) };
 // Herdr itself: the window, and herdr-core, which runs every terminal.
 const HERDR = /(Herdr\.app\/Contents\/MacOS\/Herdr|herdr-core --hc-launchd)(\s|$)/;
 const LAUNCHERS = /^(node|nodejs|python[\d.]*|ruby|bun|deno|sh|bash|zsh|env|exec|npx)$/;
@@ -367,7 +368,7 @@ export default class Left {
       // Two chats in one folder read as the same conversation: resume it once.
       if (!idle.has(terminal) || !RESUME[kind] || done.has(session)) continue;
       done.add(session);
-      hc(["send", terminal, RESUME[kind](session, folder, bypass)]);
+      RESUME[kind](terminal, session, folder, bypass);
       n += 1;
     }
     if (n) notify({ title: `Resumed ${n} agent${n > 1 ? "s" : ""} after the restart`, level: "info", timeout: 4000 });
@@ -620,6 +621,7 @@ export default class Left {
     const mem = pane.terminal ? this.memory.get(pane.terminal) : null;
     const status = pane.status ?? "idle";
     const health = [];
+    if (facts.accounts?.[pane.terminal]?.bypass) health.push(pill(k, [icon("zap", 11), "bypass"], k.pink));
     if (context) health.push(pill(k, [icon("brain", 11), `${tokensShort(context)} context`], context >= HEAVY_CONTEXT ? k.yellow : k.green));
     if (mem) health.push(pill(k, [icon("cpu", 11), `${bytes(mem)} RAM`], mem >= 2 * GB ? k.red : mem >= GB ? k.yellow : k.green));
     const statePill = status === "blocked" ? pill(k, "needs you", k.red) : status === "working" ? pill(k, "running", k.yellow) : status === "done" ? pill(k, "done", k.green) : null;
@@ -937,9 +939,16 @@ export default class Left {
           : x.agents.length
             ? h_flex().gap(3).children(x.agents.map((p) => dot(k, p.status ?? "idle", 8)))
             : null;
+    // Seen on a folded project too: a chat in it skips permissions.
+    const bypass = x.agents.some((p) => this.facts.accounts?.[p.terminal]?.bypass);
     const port = x.shells.map((p) => shellBusy(p, this.facts)?.ports[0]).find(Boolean);
-    if (!port) return agent;
-    return h_flex().gap(5).items_center().child(pill(k, `:${port}`, k.blue)).when(Boolean(agent), (el) => el.child(agent));
+    if (!port && !bypass) return agent;
+    return h_flex()
+      .gap(5)
+      .items_center()
+      .when(bypass, (el) => el.child(icon("zap", 12, readable(k, k.pink))))
+      .when(Boolean(port), (el) => el.child(pill(k, `:${port}`, k.blue)))
+      .when(Boolean(agent), (el) => el.child(agent));
   }
 
   // A project's or a repo's top line: its tile (a click picks an icon), its
