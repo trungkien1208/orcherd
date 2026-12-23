@@ -7,9 +7,9 @@
 // account's sign-in in the chat's folder, with any chat sharing it, and FUEL
 // shows it BORROWED. While it borrows, the account the chat is at home on
 // says HOME and its button is RETURN: the borrow ends, no restart.
-// Whatever starts Claude (restart, new pane, new chat) first asks whether it
-// asks for permissions or skips them (bypass); b skips them at once. On the
-// IN USE row, b restarts the chat where it is, the other way round.
+// Whatever starts Claude (switch, restart, new pane, new chat) has two buttons:
+// plain asks for permissions, + BYPASS (b) skips them. On the IN USE row, b
+// restarts the chat where it is, the other way round.
 // Without an agent in front, SWITCH starts a new chat on the account: in the
 // shell in front, which stays on it, else in a new tab. The
 // default account for new chats is Settings › Accounts' business, never this.
@@ -49,7 +49,6 @@ export default class Accounts {
     this.tabChosen = false;
     this.busy = null;
     this.choosing = null; // account id whose hand-off choices show
-    this.way = null; // how that chat moves ("restart", "new_pane", "start"), once only its permissions are left to ask
     this.adding = false;
     this.mode = "ask";
     this.keychain = null;
@@ -229,17 +228,13 @@ export default class Accounts {
 
   // SWITCH: Claude to Claude has three ways (orcha's switch_mode); anything
   // else continues in a new pane with notes.
-  // `bypass`: Claude skips permissions, or asks for them; not said yet, the
-  // row asks (keep running starts nothing, so it never does).
-  switchTo(account, how, cx, bypass) {
+  // `bypass`: the Claude it starts skips permissions (keep running starts none).
+  switchTo(account, how, cx, bypass = false) {
     const from = focusedAgent();
     if (this.busy) return;
-    if (!from) {
-      if (account.kind === "claude" && bypass === undefined) return this.askPermissions(account, "start", cx);
-      return this.withoutAgent(account, cx, bypass);
-    }
+    if (!from) return this.withoutAgent(account, cx, bypass);
     // Enter on the row in use: the chat is there already.
-    if (account.id === this.using && bypass === undefined) return;
+    if (account.id === this.using && !how) return;
     const claudeToClaude = account.kind === "claude" && from.program?.key?.includes("claude");
     // Gemini to Gemini: the same chat restarts on it (every Gemini account reads ~/.gemini's chats).
     const geminiToGemini = account.kind === "gemini" && from.program?.key?.includes("gemini");
@@ -250,12 +245,10 @@ export default class Accounts {
     if (way === "keep" && keepMovesOthers(this.keep, account)) way = "restart";
     if (way === "keep" && (this.keep?.why || isStation(account))) way = null;
     if (!way) {
-      this.choosing = this.choosing === account.id && !this.way ? null : account.id;
-      this.way = null;
+      this.choosing = this.choosing === account.id ? null : account.id;
       cx.notify();
       return;
     }
-    if (way !== "keep" && account.kind === "claude" && bypass === undefined) return this.askPermissions(account, way, cx);
     this.busy = account.id;
     this.choosing = null;
     cx.notify();
@@ -269,7 +262,7 @@ export default class Accounts {
       else {
         const moved = way === "keep" && this.keep?.others ? `This chat and ${this.keep.others} more on the same folder` : "This chat";
         const back = way === "keep" && account.id === this.home;
-        const body = back ? `${moved} ${this.keep?.others ? "are" : "is"} back on ${this.keep?.others ? "their" : "its"} own account: nothing borrowed. Claude picks it up within half a minute.` : way === "keep" ? `${moved} keep${this.keep?.others ? "" : "s"} running, borrowing its sign-in (FUEL says BORROWED). Claude picks it up within half a minute. RETURN in ACCOUNTS ends the borrow.` : way === "restart" ? `Only this chat: same pane, restarted on the account${bypass === undefined ? "" : bypass ? ", skipping permissions" : ", asking for permissions"}.` : "A new agent opens beside the old one and sums up first.";
+        const body = back ? `${moved} ${this.keep?.others ? "are" : "is"} back on ${this.keep?.others ? "their" : "its"} own account: nothing borrowed. Claude picks it up within half a minute.` : way === "keep" ? `${moved} keep${this.keep?.others ? "" : "s"} running, borrowing its sign-in (FUEL says BORROWED). Claude picks it up within half a minute. RETURN in ACCOUNTS ends the borrow.` : way === "restart" ? `Only this chat: same pane, restarted on the account${account.kind !== "claude" ? "" : bypass ? ", skipping permissions" : ", asking for permissions"}.` : "A new agent opens beside the old one and sums up first.";
         notify({ title: back ? `The chat is back on ${account.label ?? account.id}` : account.id === this.using ? "The chat restarts" : `The chat moves to ${account.label ?? account.id}`, body, level: "success", timeout: 6000 });
         this.close();
       }
@@ -293,23 +286,15 @@ export default class Accounts {
     });
   }
 
-  // The row's second question: does the Claude about to start ask for permissions?
-  askPermissions(a, way, cx) {
-    this.choosing = a.id;
-    this.way = way;
-    cx.notify();
-  }
-
-  // b: Claude on `a` skipping permissions, the chat in front restarted or a
-  // new one; on the IN USE row, the other way round from now. Null when `a`
-  // can't: { label, go } (`label`: it has a button of its own).
+  // + BYPASS (b): Claude on `a` skipping permissions, the way Settings ›
+  // Hand-off says, else restarted; on the IN USE row, the other way round
+  // from now. Null when `a` can't: { label, go }.
   bypassAction(a) {
     if (a?.kind !== "claude" || a.why) return null;
-    const from = focusedAgent();
-    if (!from) return this.held(a) ? null : { label: null, go: (cx) => this.withoutAgent(a, cx, true) };
-    if (!from.program?.key?.includes("claude")) return null;
-    if (a.id === this.using) return { label: this.bypass ? "RESTART, NO BYPASS" : "RESTART + BYPASS", go: (cx) => this.switchTo(a, "restart", cx, !this.bypass) };
-    return this.held(a) ? null : { label: null, go: (cx) => this.switchTo(a, "restart", cx, true) };
+    const claude = focusedAgent()?.program?.key?.includes("claude");
+    if (a.id === this.using) return claude ? { label: this.bypass ? "RESTART, NO BYPASS" : "RESTART + BYPASS", go: (cx) => this.switchTo(a, "restart", cx, !this.bypass) } : null;
+    if (this.held(a)) return null;
+    return { label: "SWITCH + BYPASS", go: (cx) => this.switchTo(a, this.mode === "new_pane" ? "new_pane" : "restart", cx, true) };
   }
 
   refresh(cx) {
@@ -350,24 +335,20 @@ export default class Accounts {
             : button(k, `switch-${a.id}`, `SWITCH${enter}`, (_e, cx) => this.switchTo(a, null, cx), { primary: isBest, small: true });
     // Keep running onto another account only for a chat alone on its folder.
     const noKeep = Boolean(this.keep?.why) || isStation(a) || keepMovesOthers(this.keep, a);
-    const asking = this.choosing === a.id && this.way;
-    const choices = asking
-      ? h_flex()
+    const both = (id, label, way, primary = false) =>
+      h_flex()
+        .gap(6)
+        .child(button(k, `${id}-${a.id}`, label, (_e, cx) => this.switchTo(a, way, cx), { small: true, primary }))
+        .child(button(k, `${id}-bypass-${a.id}`, `${label} + BYPASS`, (_e, cx) => this.switchTo(a, way, cx, true), { small: true }));
+    const choices = this.choosing === a.id
+      ? v_flex()
           .gap(6)
           .pt(4)
-          .items_center()
-          .child(div().text_size(11.5).text_color(k.muted).child({ start: "New chat:", restart: "Restart:", new_pane: "New pane:" }[this.way]))
-          .child(button(k, `ask-${a.id}`, `ASK PERMISSIONS${cursor && !this.bypass ? " ↵" : ""}`, (_e, cx) => this.switchTo(a, this.way, cx, false), { small: true, primary: !this.bypass }))
-          .child(button(k, `skip-${a.id}`, `BYPASS${cursor ? (this.bypass ? " ↵" : "  B") : ""}`, (_e, cx) => this.switchTo(a, this.way, cx, true), { small: true, primary: this.bypass }))
-      : this.choosing === a.id
-      ? h_flex()
-          .gap(6)
-          .pt(4)
-          .items_center()
+          .items_start()
           .child(div().text_size(11.5).text_color(k.muted).child("Move this chat:"))
           .when(!noKeep, (el) => el.child(button(k, `keep-${a.id}`, this.keep?.others ? `KEEP RUNNING · ${this.keep.others + 1} CHATS` : "KEEP RUNNING", (_e, cx) => this.switchTo(a, "keep", cx), { small: true, primary: true })))
-          .child(button(k, `restart-${a.id}`, "RESTART", (_e, cx) => this.switchTo(a, "restart", cx), { small: true, primary: noKeep }))
-          .child(button(k, `pane-${a.id}`, "NEW PANE", (_e, cx) => this.switchTo(a, "new_pane", cx), { small: true }))
+          .child(both("restart", "RESTART", "restart", noKeep))
+          .child(both("pane", "NEW PANE", "new_pane"))
       : null;
     // What each way does, in a line: nobody should have to try one to find out.
     const keepLine = isStation(a) ? "No keep running on a hub account: its token lives only in claude's env."
@@ -376,15 +357,15 @@ export default class Accounts {
       : this.keep?.others ? `Keep running: no restart, the ${this.keep.others + 1} chats on this folder go back together.`
       : "Keep running: no restart, the chat borrows the account within half a minute.";
     const keepNote = this.choosing !== a.id ? null
-      : asking ? div().text_size(11).text_color(k.dim).child(`Bypass skips every permission prompt${this.bypass ? ", as this chat does now" : ""}.`)
       : v_flex()
           .gap(1)
           .text_size(11)
           .text_color(k.dim)
           .child(div().child(keepLine))
           .child(div().child("Restart: same chat, only this pane, Claude starts again on the account."))
-          .child(div().child("New pane: a new agent beside this one reads notes and sums up first."));
-    const bypass = busy ? null : this.bypassAction(a);
+          .child(div().child("New pane: a new agent beside this one reads notes and sums up first."))
+          .child(div().child(`+ Bypass: Claude skips every permission prompt${this.bypass ? ", as this chat does now" : ""}. Without it, Claude asks.`));
+    const bypass = busy || (!inUse && needsSignIn(a, gauges)) ? null : this.bypassAction(a);
     const body = h_flex()
       .id(`account-${a.id}`)
       .flex_none()
@@ -582,10 +563,6 @@ export default class Accounts {
     if (e.key === "r") return this.refresh(cx);
     if (!n) return;
     if (e.key === "e") return this.startRename(visible[this.at], cx);
-    // The row under the cursor asks about permissions: b and Enter answer.
-    const asked = this.way && this.choosing === visible[this.at].id;
-    if (e.key === "b" && asked) return this.switchTo(visible[this.at], this.way, cx, true);
-    if (e.key === "enter" && asked) return this.switchTo(visible[this.at], this.way, cx, this.bypass);
     if (e.key === "b") return this.bypassAction(visible[this.at])?.go(cx);
     if (e.key === "p") return this.useForProject(visible[this.at], cx);
     if (e.key === "down" || e.key === "j") this.at = (this.at + 1) % n;
